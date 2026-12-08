@@ -20,9 +20,10 @@ enum class ParticleStatus : std::uint8_t {
   Truncated = 3,       // reached tpmc.max_reflections; history terminated
   LostInsideBody = 4,  // hit a closed surface from the inside (numerical failure)
   Invalid = 5,         // non-finite state or invalid re-emission (numerical failure)
+  Adsorbed = 6,        // stayed on the surface (MD kernel: no fragment left); normal end of a history
 };
 
-inline constexpr int kNumParticleStatus = 6;
+inline constexpr int kNumParticleStatus = 7;
 
 const char* to_string(ParticleStatus s);
 

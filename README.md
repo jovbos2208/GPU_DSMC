@@ -41,6 +41,7 @@ build/cpu-debug/vleo_solver --config configs/simulations/tpmc_cll.yaml \
 | [docs/conventions.md](docs/conventions.md) | SI units, axes, normals, sign conventions, RNG |
 | [docs/geometry.md](docs/geometry.md) | STL import, mesh checks, epsilon strategy, BVH, inflow, transport |
 | [docs/tpmc.md](docs/tpmc.md) | Maxwell/CLL kernels, event weight, tallies, statistics, output, physics verification |
+| [docs/md_kernel.md](docs/md_kernel.md) | tabulated MD scattering kernel for atomic oxygen (TPMC): configuration, file format, validation, limitations |
 | [docs/dsmc.md](docs/dsmc.md) | DSMC time loop, grid and cut cells, NTC/VHS, block averaging, diagnostics, convergence studies, mixtures and internal energy |
 | [docs/species.md](docs/species.md) | species data with sources |
 | [docs/capabilities.md](docs/capabilities.md) | capability matrix: supported combinations and their validation |

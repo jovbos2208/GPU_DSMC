@@ -15,6 +15,7 @@ TransportCounters count_particles(const ParticleStorage& p, std::size_t n) {
   c.truncated = sums[static_cast<int>(ParticleStatus::Truncated)];
   c.lost_inside_body = sums[static_cast<int>(ParticleStatus::LostInsideBody)];
   c.invalid = sums[static_cast<int>(ParticleStatus::Invalid)];
+  c.adsorbed = sums[static_cast<int>(ParticleStatus::Adsorbed)];
   c.surface_interactions = sums[kNumParticleStatus];
   c.histories_with_hits = sums[kNumParticleStatus + 1];
   c.max_interactions = sums[kNumParticleStatus + 2];

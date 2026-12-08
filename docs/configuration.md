@@ -98,6 +98,8 @@ Either inline:
 | `cll.sigma_t` | real | R if model = cll | [0, 2], tangential momentum accommodation |
 | `cll.alpha_rot`, `cll.alpha_vib` | real | O | [0, 1], rotational / vibrational energy accommodation of molecules; default `alpha_n` |
 
+| `md_kernel.file` | string | O | tabulated MD scattering kernel for atomic oxygen (TPMC only, gas must contain `O`); path relative to the file that names it; [md_kernel.md](md_kernel.md). O uses the kernel, all other species the selected `model` |
+
 The block of the non-selected model may be present; it is validated too.
 
 or as a reference to a material file (then it must be the only key):

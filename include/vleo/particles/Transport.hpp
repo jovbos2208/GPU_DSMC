@@ -31,6 +31,17 @@
 // Per history the sums are accumulated in registers and written once to the
 // history tally array (no atomics, deterministic). Optionally the same event
 // values are added atomically to per-triangle surface tallies.
+//
+// Interactions that change the particle (MD kernel, docs/md_kernel.md) set the
+// optional fields of InteractionResult:
+//   explicit_balance  dp_e and dE_e are given by the model (several fragments
+//                     leave, or none: mass is not conserved per event)
+//   absorbed          nothing leaves: the history ends with status Adsorbed
+//   species           species of the particle that is followed further
+//   weight_factor     the history continues with ONE of k leaving fragments,
+//                     chosen uniformly; its later events count k times
+// All event values of a history are multiplied by its accumulated weight w
+// (w = 1 for Maxwell/CLL, so their results are unchanged).
 
 #include <cstdint>
 
@@ -59,10 +70,19 @@ struct SurfaceEvent {
   SpeciesModes modes;               // mass and internal modes of the species
 };
 
+inline constexpr std::uint32_t kSameSpecies = 0xFFFFFFFFu;
+
 struct InteractionResult {
   Vec3 velocity;
   double e_rot;
   double e_vib;
+  // Optional, for models that change the particle (see the header comment).
+  std::uint32_t species = kSameSpecies;
+  double weight_factor = 1.0;
+  bool absorbed = false;
+  bool explicit_balance = false;
+  Vec3 dp = Vec3();  // momentum to the body of this event (explicit_balance)
+  double de = 0.0;   // energy to the wall of this event (explicit_balance)
 };
 
 // Specular reflection at a wall at rest: reference model for transport tests
@@ -100,7 +120,7 @@ struct TallyTargets {
 
 // Result counters of one transport launch. Every history ends in exactly one
 // final state, so injected == exited + truncated + lost_inside_body + invalid
-// holds by construction; active must be zero.
+// + adsorbed holds by construction; active must be zero.
 struct TransportCounters {
   std::uint64_t injected = 0;
   std::uint64_t active = 0;
@@ -108,12 +128,13 @@ struct TransportCounters {
   std::uint64_t truncated = 0;
   std::uint64_t lost_inside_body = 0;
   std::uint64_t invalid = 0;
+  std::uint64_t adsorbed = 0;              // ended on the surface (MD kernel only)
   std::uint64_t surface_interactions = 0;  // processed interactions (all histories)
   std::uint64_t histories_with_hits = 0;   // histories with >= 1 interaction
   std::uint64_t max_interactions = 0;      // largest per-history count
 
   bool balanced() const {
-    return active == 0 && injected == exited + truncated + lost_inside_body + invalid;
+    return active == 0 && injected == exited + truncated + lost_inside_body + invalid + adsorbed;
   }
   TransportCounters& operator+=(const TransportCounters& o) {
     injected += o.injected;
@@ -122,6 +143,7 @@ struct TransportCounters {
     truncated += o.truncated;
     lost_inside_body += o.lost_inside_body;
     invalid += o.invalid;
+    adsorbed += o.adsorbed;
     surface_interactions += o.surface_interactions;
     histories_with_hits += o.histories_with_hits;
     max_interactions = o.max_interactions > max_interactions ? o.max_interactions : max_interactions;
@@ -162,6 +184,7 @@ struct HistoryState {
   std::uint64_t id = 0;
   std::uint32_t species = 0;
   std::uint32_t k = 0;  // interactions so far
+  double w = 1.0;       // statistical weight of the followed particle (MD kernel fragments)
   ParticleStatus status = ParticleStatus::Active;
   Vec3 dp_sum, dl_sum;
   double de_sum = 0.0, de_pos = 0.0, de_neg = 0.0;
@@ -176,10 +199,14 @@ KOKKOS_INLINE_FUNCTION void follow_history(HistoryState& h, const DeviceGeometry
                                            const Kokkos::View<const SpeciesModes*>& species_modes,
                                            const TallyTargets& tally) {
   int ignore = -1;
-  const double mass = species_mass.extent(0) > h.species ? species_mass(h.species) : 1.0;
+  auto species_data = [&](std::uint32_t sp, double& m, SpeciesModes& sm) {
+    m = species_mass.extent(0) > sp ? species_mass(sp) : 1.0;
+    sm = species_modes.extent(0) > sp ? species_modes(sp) : SpeciesModes{};
+    sm.mass = m;
+  };
+  double mass = 1.0;
   SpeciesModes modes;
-  if (species_modes.extent(0) > h.species) modes = species_modes(h.species);
-  modes.mass = mass;
+  species_data(h.species, mass, modes);
   const bool surface_tally = tally.surface.extent(0) > 0;
 
   while (h.status == ParticleStatus::Active) {
@@ -211,18 +238,29 @@ KOKKOS_INLINE_FUNCTION void follow_history(HistoryState& h, const DeviceGeometry
     const Vec3 v_in = h.vel;
     const double e_int_in = h.e_rot + h.e_vib;
     const InteractionResult res = interaction(ev, rng);
-    h.vel = res.velocity;
-    h.e_rot = res.e_rot;
-    h.e_vib = res.e_vib;
     ++h.k;
-    if (!(dot(h.vel, n_gas) > 0.0) || !is_finite(h.vel)) {
-      h.status = ParticleStatus::Invalid;
-      break;
+    if (!res.absorbed) {
+      h.vel = res.velocity;
+      h.e_rot = res.e_rot;
+      h.e_vib = res.e_vib;
+      if (!(dot(h.vel, n_gas) > 0.0) || !is_finite(h.vel)) {
+        h.status = ParticleStatus::Invalid;
+        break;
+      }
     }
-    // Event balance (accumulated only for valid interactions).
-    const Vec3 vw = interaction.wall_velocity(hit.triangle);
-    const Vec3 dp = mass * (v_in - h.vel);
-    const double de = 0.5 * mass * (norm2(v_in - vw) - norm2(h.vel - vw)) + (e_int_in - h.e_rot - h.e_vib);
+    // Event balance (accumulated only for valid interactions), times the history weight.
+    Vec3 dp;
+    double de;
+    if (res.explicit_balance) {
+      dp = res.dp;
+      de = res.de;
+    } else {
+      const Vec3 vw = interaction.wall_velocity(hit.triangle);
+      dp = mass * (v_in - h.vel);
+      de = 0.5 * mass * (norm2(v_in - vw) - norm2(h.vel - vw)) + (e_int_in - h.e_rot - h.e_vib);
+    }
+    dp = h.w * dp;
+    de = h.w * de;
     h.dp_sum += dp;
     h.dl_sum += cross(h.pos - tally.moment_center, dp);
     h.de_sum += de;
@@ -234,8 +272,17 @@ KOKKOS_INLINE_FUNCTION void follow_history(HistoryState& h, const DeviceGeometry
       Kokkos::atomic_add(&tally.surface(t, kSurfPz), dp.z);
       Kokkos::atomic_add(&tally.surface(t, kSurfE), de);
       Kokkos::atomic_add(&tally.surface(t, de >= 0.0 ? kSurfEPos : kSurfENeg), de);
-      Kokkos::atomic_add(&tally.surface(t, kSurfHits), 1.0);
+      Kokkos::atomic_add(&tally.surface(t, kSurfHits), h.w);
     }
+    if (res.absorbed) {
+      h.status = ParticleStatus::Adsorbed;
+      break;
+    }
+    if (res.species != kSameSpecies && res.species != h.species) {
+      h.species = res.species;
+      species_data(h.species, mass, modes);
+    }
+    h.w *= res.weight_factor;
     h.pos = h.pos + geo.surface_offset_m * n_gas;
     ignore = hit.triangle;
   }

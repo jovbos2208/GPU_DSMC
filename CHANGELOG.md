@@ -7,6 +7,13 @@ scheme in [docs/development.md](docs/development.md#versioning).
 ## [Unreleased]
 
 ### Added
+- MD scattering kernel for atomic oxygen (TPMC, `surface.md_kernel`,
+  [docs/md_kernel.md](docs/md_kernel.md)): tabulated MD impacts per incidence
+  angle with 0..k O/O2 fragments; adsorption ends a history (new status
+  `adsorbed`, counted in `diagnostics.adsorbed`), several fragments continue as
+  one weighted history, O → O2 switches the species. Other species keep
+  Maxwell/CLL. File format `vleo_md_kernel 1`; `scripts/md_kernel_export.py`.
+  Maxwell/CLL results are unchanged.
 - DSMC cell-state output `dsmc.dt_DSMCState_out` (seconds of simulated time):
   per-cell averages over each output window – number and mass density,
   velocity, translational / rotational / vibrational / overall temperature,

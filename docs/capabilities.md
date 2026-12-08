@@ -24,6 +24,7 @@ Status of every supported combination and the test that validates it.
 | Maxwell diffuse / mixed | ✔ | full accommodation ✔ | full accommodation ✔ | `test_gsi` (KS), flat plate incl. internal energy |
 | CLL (α_n, σ_t) | ✔ | α_rot ✔ | α_vib ✔ | `test_gsi` moments/limits, `test_internal`, equilibrium Q̇ = 0 |
 | Wall velocity (tangential) | ✔ | – | – | `test_gsi` |
+| MD kernel for atomic oxygen (TPMC only, `surface.md_kernel`) | ✔ tabulated fragments, adsorption, O → O2 | O2 fragments at T_w | O2 fragments at T_w | `test_tpmc` [md_kernel], `test_transport`; end-to-end against the table ([md_kernel.md](md_kernel.md)); heat rates not validated |
 
 ## Geometry and numerics
 

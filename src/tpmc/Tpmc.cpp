@@ -4,9 +4,12 @@
 #include <type_traits>
 #include <cmath>
 #include <cstring>
+#include <optional>
 #include <sstream>
+#include <stdexcept>
 
 #include "vleo/core/Comm.hpp"
+#include "vleo/core/Species.hpp"
 
 namespace vleo {
 
@@ -116,6 +119,42 @@ TpmcResult run_tpmc(const SimulationConfig& cfg, const Geometry& geometry, const
 
   std::vector<double> masses;
   for (const auto& s : cfg.gas.species) masses.push_back(s.mass_kg);
+  std::vector<SpeciesModes> modes = make_species_modes(cfg.gas);
+
+  // MD kernel for atomic oxygen (surface.md_kernel). Fragments of O2 need the
+  // O2 species data; if O2 is not part of the gas it gets an extra index that
+  // only the transport uses (no inflow).
+  std::optional<MdKernelInfo> md_info;
+  if (cfg.surface.md_kernel) {
+    Profiler::Scope ps(prof, "tpmc.md_kernel_load");
+    const MdKernelTable table = read_md_kernel(cfg.surface.md_kernel->resolved_file);
+    gsi.md = upload(table);
+    auto index_of = [&](const std::string& name) -> std::optional<std::uint32_t> {
+      for (std::size_t i = 0; i < cfg.gas.species.size(); ++i)
+        if (cfg.gas.species[i].name == name) return static_cast<std::uint32_t>(i);
+      return std::nullopt;
+    };
+    const auto o = index_of("O");
+    if (!o) throw std::runtime_error("surface.md_kernel needs atomic oxygen 'O' in gas.species");
+    gsi.md.species_in = *o;
+    gsi.md.mass_o = masses[*o];
+    if (const auto o2 = index_of("O2")) {
+      gsi.md.species_o2 = *o2;
+    } else {
+      const auto info = find_species("O2");
+      if (!info) throw std::runtime_error("species O2 missing from the species database");
+      GasSection extra;
+      extra.species.push_back({"O2", 0.0, info->mass_kg, info->vhs, info->modes});
+      gsi.md.species_o2 = static_cast<std::uint32_t>(masses.size());
+      masses.push_back(info->mass_kg);
+      modes.push_back(make_species_modes(extra).front());
+    }
+    gsi.md.modes_o2 = modes[gsi.md.species_o2];
+    if (std::fabs(masses[gsi.md.species_o2] - 2.0 * gsi.md.mass_o) > 1.0e-3 * masses[gsi.md.species_o2])
+      throw std::runtime_error("species masses of O and O2 are inconsistent");
+    md_info = MdKernelInfo{table.source.string(), table.speed_mps, table.theta_center_deg.size(),
+                           table.impact_weight.size(), table.frag_atoms.size()};
+  }
 
   TransportSetup setup;
   setup.geometry = geometry.device;
@@ -125,7 +164,7 @@ TpmcResult run_tpmc(const SimulationConfig& cfg, const Geometry& geometry, const
   setup.max_interactions = cfg.tpmc.max_reflections;
   setup.weight = inflow.total_rate_per_s / static_cast<double>(target);
   setup.species_mass = to_device(masses, "species_mass");
-  setup.species_modes = to_device(make_species_modes(cfg.gas), "species_modes");
+  setup.species_modes = to_device(modes, "species_modes");
   setup.tally.history = Kokkos::View<double**, Kokkos::LayoutLeft>("history_tallies", local_batch, kHistoryTallies);
   setup.tally.moment_center = cfg.reference.moment_center_m;
   if (cfg.output.save_surface_fields)
@@ -136,6 +175,7 @@ TpmcResult run_tpmc(const SimulationConfig& cfg, const Geometry& geometry, const
   const AeroAxes& axes = cfg.derived.aero_axes;
 
   TpmcResult r;
+  r.md_kernel = md_info;
   r.inflow_rate_per_s = inflow.total_rate_per_s;
   r.critical_value = critical_value(cfg.statistics.confidence_level);
   const auto& conv = cfg.tpmc.convergence;
@@ -212,9 +252,9 @@ TpmcResult run_tpmc(const SimulationConfig& cfg, const Geometry& geometry, const
   Kokkos::fence();
   if (nranks > 1) {  // integer counters: exact
     TransportCounters& c = r.counters;
-    std::uint64_t v[8] = {c.injected, c.active, c.exited, c.truncated, c.lost_inside_body, c.invalid,
-                          c.surface_interactions, c.histories_with_hits};
-    comm::sum(v, 8);
+    std::uint64_t v[9] = {c.injected, c.active, c.exited, c.truncated, c.lost_inside_body, c.invalid,
+                          c.surface_interactions, c.histories_with_hits, c.adsorbed};
+    comm::sum(v, 9);
     c.injected = v[0];
     c.active = v[1];
     c.exited = v[2];
@@ -223,6 +263,7 @@ TpmcResult run_tpmc(const SimulationConfig& cfg, const Geometry& geometry, const
     c.invalid = v[5];
     c.surface_interactions = v[6];
     c.histories_with_hits = v[7];
+    c.adsorbed = v[8];
     c.max_interactions = static_cast<std::uint64_t>(comm::max(static_cast<double>(c.max_interactions)));
   }
   r.histories = done;

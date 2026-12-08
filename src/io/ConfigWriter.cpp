@@ -64,6 +64,11 @@ void walk(const SimulationConfig& c, Sink& s) {
     s.dbl("alpha_vib", c.surface.cll->alpha_vib);
     s.end();
   }
+  if (c.surface.md_kernel) {
+    s.begin("md_kernel");
+    s.str("file", c.surface.md_kernel->resolved_file.string());
+    s.end();
+  }
   s.end();
 
   s.begin("tpmc");

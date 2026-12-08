@@ -8,10 +8,12 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -401,4 +403,267 @@ TEST_CASE("Statistics helpers", "[statistics]") {
   const Estimate e = make_estimate(a, 2.0, 1.96);
   CHECK_THAT(e.value, Catch::Matchers::WithinRel(2.0 * a.mean, 1e-15));
   CHECK_THAT(e.ci_high - e.ci_low, Catch::Matchers::WithinRel(2 * 1.96 * e.std_error, 1e-14));
+}
+
+// ---------------------------------------------------------------------------
+// MD kernel (docs/md_kernel.md)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+fs::path write_kernel(const std::string& name, const std::string& text) {
+  const fs::path dir = fs::temp_directory_path() / "vleo_test_tpmc";
+  fs::create_directories(dir);
+  const fs::path f = dir / name;
+  std::ofstream(f) << text;
+  return f;
+}
+
+// One bin; impacts: 25 % nothing, 25 % one O, 50 % one O2 + one O.
+const char* kMixedKernel = R"(vleo_md_kernel 1
+# test table
+incident_species O
+speed_mps 8000
+bins 1
+30.0 3
+impacts 3
+0.25 0
+0.25 1
+0.5 2
+fragments 3
+1 1000 500 2000
+2 100 300 3000
+1 0 -200 1500
+end
+)";
+
+// Two bins (20 and 40 deg): below adsorbs everything, above emits one O.
+const char* kTwoBinKernel = R"(vleo_md_kernel 1
+incident_species O
+speed_mps 8000
+bins 2
+20 1
+40 1
+impacts 2
+1 0
+1 1
+fragments 1
+1 0 0 1000
+end
+)";
+
+const char* kAdsorbingKernel = R"(vleo_md_kernel 1
+incident_species O
+speed_mps 8000
+bins 1
+45 1
+impacts 1
+1 0
+fragments 0
+end
+)";
+
+struct ScatterSamples {
+  std::vector<Vec3> dp;
+  std::vector<double> de, weight;
+  std::vector<int> absorbed, o2;
+};
+
+ScatterSamples sample_kernel(const MdKernelTable& table, const Vec3& v_in, std::size_t n) {
+  MdKernelDevice md = upload(table);
+  md.species_in = 0;
+  md.species_o2 = 1;
+  md.mass_o = find_species("O")->mass_kg;
+  GasSection g;
+  const auto o2 = *find_species("O2");
+  g.species.push_back({"O2", 1.0, o2.mass_kg, o2.vhs, o2.modes});
+  md.modes_o2 = make_species_modes(g).front();
+  Kokkos::View<double* [6]> out("out", n);
+  Kokkos::parallel_for(
+      "md_samples", Kokkos::RangePolicy<Kokkos::IndexType<std::size_t>>(0, n), KOKKOS_LAMBDA(const std::size_t i) {
+        SurfaceEvent e{};
+        e.velocity_in = v_in;
+        e.normal_gas = Vec3(0, 0, 1);
+        e.species = 0;
+        RandomStream rng(99, i, 1u, RngStream::Test);
+        const InteractionResult r = md.scatter(e, Vec3(), 300.0, rng);
+        out(i, 0) = r.dp.x;
+        out(i, 1) = r.dp.y;
+        out(i, 2) = r.dp.z;
+        out(i, 3) = r.de;
+        out(i, 4) = r.absorbed ? -1.0 : r.weight_factor;
+        out(i, 5) = (!r.absorbed && r.species == 1u) ? 1.0 : 0.0;
+      });
+  auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), out);
+  ScatterSamples s;
+  for (std::size_t i = 0; i < n; ++i) {
+    s.dp.emplace_back(h(i, 0), h(i, 1), h(i, 2));
+    s.de.push_back(h(i, 3));
+    s.absorbed.push_back(h(i, 4) < 0 ? 1 : 0);
+    s.weight.push_back(h(i, 4));
+    s.o2.push_back(static_cast<int>(h(i, 5)));
+  }
+  return s;
+}
+
+template <class F>
+void check_mean(std::size_t n, F value, double ref, const char* what) {
+  double s = 0, s2 = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const double v = value(i);
+    s += v;
+    s2 += v * v;
+  }
+  const double nn = static_cast<double>(n);
+  const double mean = s / nn, se = std::sqrt(std::max(s2 / nn - mean * mean, 0.0) / nn);
+  INFO(what << ": " << mean << " +- " << se << ", reference " << ref);
+  CHECK(std::fabs(mean - ref) <= 5.0 * se + 1e-12 * std::fabs(ref));
+}
+
+std::string md_surface_yaml(const fs::path& kernel, const std::string& base = "maxwell") {
+  std::ostringstream os;
+  os << "surface:\n  model: " << base << "\n  temperature_K: 300\n  maxwell:\n    diffuse_fraction: 1.0\n"
+     << "  md_kernel:\n    file: " << kernel.string() << "\n";
+  return os.str();
+}
+
+}  // namespace
+
+TEST_CASE("MD kernel: reading and checking the table", "[tpmc][md_kernel]") {
+  const MdKernelTable t = read_md_kernel(write_kernel("mixed.txt", kMixedKernel));
+  CHECK(t.incident_species == "O");
+  CHECK(t.speed_mps == 8000.0);
+  CHECK(t.theta_center_deg.size() == 1);
+  CHECK(t.impact_weight.size() == 3);
+  CHECK(t.frag_atoms.size() == 3);
+  const auto m = md_kernel_bin_moments(t);
+  REQUIRE(m.size() == 1);
+  CHECK_THAT(m[0].atoms_out, Catch::Matchers::WithinRel(0.25 * 1 + 0.5 * 3, 1e-14));
+  CHECK_THAT(m[0].p_out_n, Catch::Matchers::WithinRel(0.25 * 2000 + 0.5 * (2 * 3000 + 1500), 1e-14));
+
+  auto bad = [](const std::string& name, std::string text, const std::string& from, const std::string& to) {
+    text.replace(text.find(from), from.size(), to);
+    return write_kernel(name, text);
+  };
+  const std::string k = kMixedKernel;
+  CHECK_THROWS_WITH(read_md_kernel(bad("b1.txt", k, "vleo_md_kernel 1", "vleo_md_kernel 2")),
+                    Catch::Matchers::ContainsSubstring("header"));
+  CHECK_THROWS_WITH(read_md_kernel(bad("b2.txt", k, "0.5 2", "0.4 2")),
+                    Catch::Matchers::ContainsSubstring("do not sum to 1"));
+  CHECK_THROWS_WITH(read_md_kernel(bad("b3.txt", k, "1 0 -200 1500", "1 0 -200 -1500")),
+                    Catch::Matchers::ContainsSubstring("v_n > 0"));
+  CHECK_THROWS_WITH(read_md_kernel(bad("b4.txt", k, "1 0 -200 1500", "3 0 -200 1500")),
+                    Catch::Matchers::ContainsSubstring("1 (O) or 2 (O2)"));
+  CHECK_THROWS_WITH(read_md_kernel(bad("b5.txt", k, "fragments 3", "fragments 4")),
+                    Catch::Matchers::ContainsSubstring("fragment count"));
+  CHECK_THROWS_WITH(read_md_kernel(bad("b6.txt", k, "incident_species O", "incident_species N")),
+                    Catch::Matchers::ContainsSubstring("incident_species O"));
+  CHECK_THROWS_WITH(read_md_kernel(fs::path("/nonexistent/kernel.txt")), Catch::Matchers::ContainsSubstring("cannot open"));
+}
+
+TEST_CASE("MD kernel: sampled outcomes reproduce the table", "[tpmc][md_kernel][physics]") {
+  const MdKernelTable t = read_md_kernel(write_kernel("mixed.txt", kMixedKernel));
+  const double V = 8000.0, th = 30.0 * constants::pi / 180.0;
+  const Vec3 v_in(V * std::sin(th), 0.0, -V * std::cos(th));  // t = +x, b = +y, n = +z
+  const std::size_t n = 400000 / VLEO_TEST_SCALE;
+  const ScatterSamples s = sample_kernel(t, v_in, n);
+  const double m = find_species("O")->mass_kg;
+  // mean outgoing momentum (local = global here): x 350 m, y 0 (mirror), z 4250 m
+  check_mean(n, [&](std::size_t i) { return s.dp[i].x; }, m * v_in.x - 350.0 * m, "dp_x");
+  check_mean(n, [&](std::size_t i) { return s.dp[i].y; }, 0.0, "dp_y");
+  check_mean(n, [&](std::size_t i) { return s.dp[i].z; }, m * v_in.z - 4250.0 * m, "dp_z");
+  check_mean(n, [&](std::size_t i) { return static_cast<double>(s.absorbed[i]); }, 0.25, "P(adsorbed)");
+  check_mean(n, [&](std::size_t i) { return static_cast<double>(s.o2[i]); }, 0.25, "P(continue as O2)");
+  check_mean(n, [&](std::size_t i) { return s.absorbed[i] ? 0.0 : s.weight[i]; }, 0.25 * 1 + 0.5 * 2, "weight");
+  // energy: translational out plus O2 internal energy at T_w (rotation k T_w, harmonic vibration)
+  const auto o2 = *find_species("O2");
+  const double kT = constants::k_B * 300.0, tv = o2.modes.vib_temperature_K;
+  const double e_vib = constants::k_B * tv / std::expm1(tv / 300.0);
+  const double e_out = 0.25 * 0.5 * m * (1000. * 1000 + 500 * 500 + 2000 * 2000) +
+                       0.5 * (0.5 * 2 * m * (100. * 100 + 300 * 300 + 3000 * 3000) + kT + e_vib +
+                              0.5 * m * (200. * 200 + 1500 * 1500));
+  check_mean(n, [&](std::size_t i) { return s.de[i]; }, 0.5 * m * V * V - e_out, "dE");
+}
+
+TEST_CASE("MD kernel: linear interpolation between bins", "[tpmc][md_kernel]") {
+  const MdKernelTable t = read_md_kernel(write_kernel("twobin.txt", kTwoBinKernel));
+  const std::size_t n = 100000 / VLEO_TEST_SCALE;
+  for (const auto& [deg, p_ads] : {std::pair{10.0, 1.0}, {25.0, 0.75}, {35.0, 0.25}, {60.0, 0.0}}) {
+    const double a = deg * constants::pi / 180.0;
+    const ScatterSamples s = sample_kernel(t, {8000 * std::sin(a), 0, -8000 * std::cos(a)}, n);
+    INFO("theta = " << deg);
+    check_mean(n, [&](std::size_t i) { return static_cast<double>(s.absorbed[i]); }, p_ads, "P(adsorbed)");
+  }
+}
+
+TEST_CASE("MD kernel in TPMC: adsorbing surface takes all incident momentum and energy", "[tpmc][md_kernel][plate]") {
+  // O is adsorbed (MD kernel), He scatters diffusely (Maxwell fallback): the
+  // plate force is the incident O flux plus the Maxwell result for He.
+  const fs::path kernel = write_kernel("adsorbing.txt", kAdsorbingKernel);
+  const double a = 40.0 * constants::pi / 180.0, V = 7500.0, T = 900.0, Tw = 300.0;
+  const Vec3 u(-V * std::cos(a), 0.0, -V * std::sin(a));
+  Problem p = make_problem(unit_plate(), md_surface_yaml(kernel), u, T, "    O: 0.7\n    He: 0.3\n",
+                           tpmc_yaml(2000000, 500000), false);
+  const TpmcResult r = run_tpmc(p.cfg, p.geometry, p.inflow);
+  REQUIRE(r.counters.balanced());
+  REQUIRE(r.md_kernel);
+  CHECK(r.md_kernel->impacts == 1);
+  CHECK(r.counters.adsorbed > 0);
+  CHECK(r.counters.lost_inside_body + r.counters.invalid == 0);
+
+  Vec3 F;
+  double Q = 0;
+  for (const auto& sp : p.cfg.gas.species) {
+    const double nd = p.cfg.gas.number_density_m3 * sp.mole_fraction;
+    for (const Vec3& nrm : {Vec3(0, 0, 1), Vec3(0, 0, -1)}) {
+      if (sp.name == "O") {
+        const SideFlux f = side_flux(nrm, u, nd, T, sp.mass_kg);
+        F += -f.P_i * nrm + f.tau_i;
+        Q += f.E_i;
+      } else {
+        const PlateResult pr = plate_maxwell(nrm, u, nd, T, sp.mass_kg, 1.0, Tw);
+        F += pr.force;
+        Q += pr.heat;
+      }
+    }
+  }
+  const auto& e = r.estimates;
+  const double floor = 1e-12 * norm(F);
+  check_stat(e.force_N[0], F.x, "F_x", floor);
+  check_stat(e.force_N[1], F.y, "F_y", floor);
+  check_stat(e.force_N[2], F.z, "F_z", floor);
+  check_stat(e.heat_rate_W, Q, "Q");
+  const std::string json = results_json(r, p.cfg, "2026-01-01T00:00:00Z");
+  CHECK(json.find("\"md_kernel\"") != std::string::npos);
+  CHECK(json.find("\"adsorbed\"") != std::string::npos);
+}
+
+TEST_CASE("MD kernel: configuration checks", "[tpmc][md_kernel][config]") {
+  const fs::path kernel = write_kernel("adsorbing.txt", kAdsorbingKernel);
+  const Vec3 u(-7500, 0, 0);
+  // accepted: path resolved, written back by the config writer
+  Problem p = make_problem(unit_plate(), md_surface_yaml(kernel), u, 900.0, "    O: 1.0\n", tpmc_yaml(1000, 1000), false);
+  REQUIRE(p.cfg.surface.md_kernel);
+  CHECK(p.cfg.surface.md_kernel->resolved_file == kernel);
+  // rejected: DSMC, no O in the gas, missing file
+  {
+    const fs::path dir = kernel.parent_path();
+    const fs::path stl = dir / "md_plate.stl";
+    write_stl_ascii(stl, unit_plate());
+    std::ostringstream y;
+    y << "simulation:\n  name: t\n  mode: dsmc\n  random_seed: 1\n"
+      << "geometry:\n  file: " << stl.string() << "\n  require_closed: false\n"
+      << "reference:\n  area_m2: 1.0\n  length_m: 1.0\n  moment_center_m: [0, 0, 0]\n  lift_axis_body: [0, 0, 1]\n"
+      << "gas:\n  number_density_m3: 1.0e14\n  translational_temperature_K: 900\n"
+      << "  bulk_velocity_body_mps: [-7500, 0, 0]\n  species:\n    O: 1.0\n"
+      << md_surface_yaml(kernel);
+    CHECK_THROWS_WITH(parse_simulation_config(y.str(), dir),
+                      Catch::Matchers::ContainsSubstring("supported for simulation.mode 'tpmc' only"));
+  }
+  CHECK_THROWS_WITH(make_problem(unit_plate(), md_surface_yaml(kernel), u, 900.0, "    He: 1.0\n",
+                                 tpmc_yaml(1000, 1000), false),
+                    Catch::Matchers::ContainsSubstring("has no 'O'"));
+  CHECK_THROWS_WITH(make_problem(unit_plate(), md_surface_yaml(kernel.parent_path() / "missing.txt"), u, 900.0,
+                                 "    O: 1.0\n", tpmc_yaml(1000, 1000), false),
+                    Catch::Matchers::ContainsSubstring("cannot open"));
 }

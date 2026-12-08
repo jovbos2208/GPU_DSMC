@@ -10,6 +10,7 @@ const char* to_string(ParticleStatus s) {
     case ParticleStatus::Truncated: return "truncated";
     case ParticleStatus::LostInsideBody: return "lost_inside_body";
     case ParticleStatus::Invalid: return "invalid";
+    case ParticleStatus::Adsorbed: return "adsorbed";
   }
   return "?";
 }

@@ -96,11 +96,19 @@ struct CLLParameters {
   double alpha_vib = 0.0;  // vibrational energy accommodation (default: alpha_n)
 };
 
+// Tabulated MD scattering kernel for atomic oxygen (docs/md_kernel.md).
+// TPMC only; all other species use the Maxwell/CLL model of the section.
+struct MdKernelParameters {
+  std::string file;                     // as written in the input
+  std::filesystem::path resolved_file;  // absolute (relative to the file that names it)
+};
+
 struct SurfaceSection {
   GSIModel model = GSIModel::Maxwell;
   double temperature_K = 0.0;
   std::optional<MaxwellParameters> maxwell;  // always set if model == Maxwell
   std::optional<CLLParameters> cll;          // always set if model == CLL
+  std::optional<MdKernelParameters> md_kernel;
   std::filesystem::path material_file;       // empty unless loaded via surface.material_file
 };
 

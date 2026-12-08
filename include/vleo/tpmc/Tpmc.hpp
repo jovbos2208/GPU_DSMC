@@ -25,16 +25,21 @@
 #include "vleo/particles/Inflow.hpp"
 #include "vleo/particles/Transport.hpp"
 #include "vleo/tally/Statistics.hpp"
+#include "vleo/tpmc/MdKernel.hpp"
 
 namespace vleo {
 
 // Surface interaction for the transport kernel: per-material GSI parameters.
+// With an MD kernel (surface.md_kernel, TPMC only) atomic oxygen scatters by
+// the kernel and all other species by the Maxwell/CLL model.
 struct GsiInteraction {
   Kokkos::View<const SurfaceProperties*> properties;  // indexed by material id
   Kokkos::View<const std::uint32_t*> material;         // per triangle
+  MdKernelDevice md;                                    // disabled unless configured
 
   KOKKOS_INLINE_FUNCTION InteractionResult operator()(const SurfaceEvent& e, RandomStream& rng) const {
     const SurfaceProperties& sp = properties(material(e.triangle));
+    if (md.applies(e.species)) return md.scatter(e, sp.wall_velocity, sp.temperature_K, rng);
     const ScatteringResult r =
         scatter_particle(e.velocity_in, sp.wall_velocity, e.normal_gas, e.modes, e.e_rot_in, e.e_vib_in, sp, rng);
     return {r.velocity_out, r.e_rot_out, r.e_vib_out};
@@ -65,8 +70,16 @@ struct SurfaceFields {
   std::vector<double> impingement_rate_per_s;
 };
 
+// Summary of the MD kernel used in a run (reported in results.json).
+struct MdKernelInfo {
+  std::string file;
+  double speed_mps = 0.0;
+  std::size_t bins = 0, impacts = 0, fragments = 0;
+};
+
 struct TpmcResult {
   TpmcEstimates estimates;
+  std::optional<MdKernelInfo> md_kernel;
   MomentArray moments;  // per-history moments of all tallied quantities
   TransportCounters counters;
   std::uint64_t histories = 0;

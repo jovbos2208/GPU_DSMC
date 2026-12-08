@@ -204,8 +204,9 @@ void parse_gas(const YAML::Node& n, GasSection& out, Issues& is) {
   if (auto s = child(n, "species", p, is, Need::Required)) parse_species(*s, p + ".species", out.species, is);
 }
 
-void parse_surface_block(const YAML::Node& n, const std::string& p, SurfaceSection& out, Issues& is) {
-  if (!check_map(n, p, {"model", "temperature_K", "maxwell", "cll"}, is)) return;
+void parse_surface_block(const YAML::Node& n, const std::string& p, const fs::path& base_dir, SurfaceSection& out,
+                         Issues& is) {
+  if (!check_map(n, p, {"model", "temperature_K", "maxwell", "cll", "md_kernel"}, is)) return;
   const auto model = get_enum(n, "model", p, is, Need::Required, kGsi);
   if (model) out.model = *model;
   if (auto v = get_double_in(n, "temperature_K", p, is, Need::Required, kPositive)) out.temperature_K = *v;
@@ -230,6 +231,20 @@ void parse_surface_block(const YAML::Node& n, const std::string& p, SurfaceSecti
     }
   } else if (model == GSIModel::CLL) {
     is.add(p + ".cll", "required when model is 'cll'", &n);
+  }
+
+  if (auto m = child(n, "md_kernel", p, is, Need::Optional)) {
+    const std::string mp = p + ".md_kernel";
+    if (check_map(*m, mp, {"file"}, is)) {
+      if (auto f = get_string(*m, "file", mp, is, Need::Required)) {
+        const fs::path path = resolve(base_dir, *f);
+        std::error_code ec;
+        if (!fs::is_regular_file(path, ec))
+          is.add(mp + ".file", "cannot open '" + path.string() + "'", &*m);
+        else
+          out.md_kernel = MdKernelParameters{*f, path};
+      }
+    }
   }
 }
 
@@ -258,11 +273,11 @@ void parse_surface(const YAML::Node& n, const fs::path& base_dir, SurfaceSection
       is.add(mp + ".surface.material_file", "material files cannot reference other material files", &*block);
       return;
     }
-    parse_surface_block(*block, mp + ".surface", out, is);
+    parse_surface_block(*block, mp + ".surface", path.parent_path(), out, is);
     out.material_file = path;
     return;
   }
-  parse_surface_block(n, p, out, is);
+  parse_surface_block(n, p, base_dir, out, is);
 }
 
 void parse_tpmc(const YAML::Node& n, TPMCSection& out, Issues& is) {
@@ -450,6 +465,16 @@ SimulationConfig parse_root(const YAML::Node& root, const fs::path& base_dir) {
     if (cfg.gas.species.size() > 8) is.add("gas.species", "DSMC supports at most 8 species");
     for (const auto& sp : cfg.gas.species)
       if (!sp.vhs.available) is.add("gas.species." + sp.name, "no VHS collision data for DSMC");
+  }
+
+  // MD kernel: TPMC only, and the gas must contain the species it applies to (O).
+  if (cfg.surface.md_kernel) {
+    if (cfg.simulation.mode != SolverMode::TPMC)
+      is.add("surface.md_kernel", "is supported for simulation.mode 'tpmc' only");
+    bool has_o = false;
+    for (const auto& sp : cfg.gas.species) has_o = has_o || sp.name == "O";
+    if (!cfg.gas.species.empty() && !has_o)
+      is.add("surface.md_kernel", "applies to atomic oxygen, but gas.species has no 'O'");
   }
 
   // Cross-field checks need valid individual fields.

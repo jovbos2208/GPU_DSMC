@@ -38,6 +38,23 @@ struct RandomCosineInteraction {
   KOKKOS_INLINE_FUNCTION Vec3 wall_velocity(int) const { return Vec3(); }
 };
 
+// Model that changes the particle (like the MD kernel): every event deposits an
+// explicit momentum (1, species, mass) and continues specularly as species 1
+// with weight factor 2; the 4th event (index 3) adsorbs the particle.
+struct SplittingInteraction {
+  KOKKOS_INLINE_FUNCTION InteractionResult operator()(const SurfaceEvent& e, RandomStream&) const {
+    InteractionResult r{reflect(e.velocity_in, e.normal_gas), 0.0, 0.0};
+    r.explicit_balance = true;
+    r.dp = Vec3(1.0, static_cast<double>(e.species), e.mass_kg);
+    r.de = 1.0;
+    r.species = 1u;
+    r.weight_factor = 2.0;
+    r.absorbed = e.interaction_index == 3u;
+    return r;
+  }
+  KOKKOS_INLINE_FUNCTION Vec3 wall_velocity(int) const { return Vec3(); }
+};
+
 // Deliberately broken model: re-emits into the surface.
 struct IntoTheWallInteraction {
   KOKKOS_INLINE_FUNCTION InteractionResult operator()(const SurfaceEvent& e, RandomStream&) const {
@@ -255,6 +272,37 @@ TEST_CASE("Analytic multiple reflections between parallel plates", "[transport][
   CHECK(t.exited == 2);     // slots 0 and 2
   CHECK(t.truncated == 2);  // slots 1 (earlier launch) and 3
   CHECK(t.balanced());
+}
+
+TEST_CASE("Particle-changing interactions: weights, species change and adsorption", "[transport][device]") {
+  // Same plates as above: the particle bounces between them until the 4th hit
+  // adsorbs it. Event weights are 1, 2, 4, 8; species 0 (mass 1) before the
+  // first event, species 1 (mass 5) afterwards.
+  TriangleSoup soup;
+  primitives::add_rectangle(soup, {0, -1, 0}, {10, 0, 0}, {0, 2, 0});
+  primitives::add_rectangle(soup, {0, -1, 1}, {0, 2, 0}, {10, 0, 0});
+  Case c = make_case(soup, {-1000, 0, 0}, 0.5, /*require_closed=*/false);
+  Kokkos::View<double*> mass("mass", 2);
+  auto hm = Kokkos::create_mirror_view(mass);
+  hm(0) = 1.0;
+  hm(1) = 5.0;
+  Kokkos::deep_copy(mass, hm);
+  c.setup.species_mass = mass;
+  c.setup.tally.history = Kokkos::View<double**, Kokkos::LayoutLeft>("h", 1, kHistoryTallies);
+  ParticleStorage p(1);
+  p.clear();
+  set_particle(p, 0, {0.0, 0.0, 0.5}, {1.0, 0.0, 1.0});
+  const TransportCounters t = transport_particles(c.setup, SplittingInteraction{}, p, 1);
+  const FinalState s = read_particle(p, 0);
+  CHECK(s.status == static_cast<std::uint8_t>(ParticleStatus::Adsorbed));
+  CHECK(s.interactions == 4);
+  CHECK(t.adsorbed == 1);
+  CHECK(t.balanced());
+  auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), c.setup.tally.history);
+  CHECK(h(0, kTallyPx) == 1.0 + 2.0 + 4.0 + 8.0);
+  CHECK(h(0, kTallyPy) == 0.0 * 1.0 + 1.0 * (2.0 + 4.0 + 8.0));  // species seen by the model
+  CHECK(h(0, kTallyPz) == 1.0 * 1.0 + 5.0 * (2.0 + 4.0 + 8.0));  // its mass follows the species
+  CHECK(h(0, kTallyE) == 15.0);
 }
 
 TEST_CASE("Failure states: inside a closed body and invalid re-emission", "[transport][device]") {

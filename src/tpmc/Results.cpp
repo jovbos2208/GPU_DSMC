@@ -169,6 +169,7 @@ std::string results_json(const TpmcResult& r, const SimulationConfig& cfg, const
   w.field("truncated", r.counters.truncated);
   w.field("lost_inside_body", r.counters.lost_inside_body);
   w.field("invalid", r.counters.invalid);
+  w.field("adsorbed", r.counters.adsorbed);
   w.field("surface_interactions", r.counters.surface_interactions);
   w.field("histories_with_hits", r.counters.histories_with_hits);
   w.field("max_interactions_per_history", r.counters.max_interactions);
@@ -179,6 +180,15 @@ std::string results_json(const TpmcResult& r, const SimulationConfig& cfg, const
   w.field("ranks", static_cast<std::uint64_t>(r.ranks));
   w.field("decomposition", "history ids");
   w.end_object();
+  if (r.md_kernel) {
+    w.key("md_kernel").begin_object();
+    w.field("file", r.md_kernel->file);
+    w.field("speed_mps", r.md_kernel->speed_mps);
+    w.field("bins", static_cast<std::uint64_t>(r.md_kernel->bins));
+    w.field("impacts", static_cast<std::uint64_t>(r.md_kernel->impacts));
+    w.field("fragments", static_cast<std::uint64_t>(r.md_kernel->fragments));
+    w.end_object();
+  }
   if (!r.profile.empty()) {
     w.key("profile");
     write_profile(w, r.profile);
