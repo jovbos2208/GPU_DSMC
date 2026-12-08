@@ -64,6 +64,28 @@ void walk(const SimulationConfig& c, Sink& s) {
     s.dbl("alpha_vib", c.surface.cll->alpha_vib);
     s.end();
   }
+  if (!c.surface.species_models.empty()) {
+    s.begin("species");
+    for (const auto& m : c.surface.species_models) {
+      s.begin(m.species);
+      s.str("model", to_string(m.model));
+      if (m.maxwell) {
+        s.begin("maxwell");
+        s.dbl("diffuse_fraction", m.maxwell->diffuse_fraction);
+        s.end();
+      }
+      if (m.cll) {
+        s.begin("cll");
+        s.dbl("alpha_n", m.cll->alpha_n);
+        s.dbl("sigma_t", m.cll->sigma_t);
+        s.dbl("alpha_rot", m.cll->alpha_rot);
+        s.dbl("alpha_vib", m.cll->alpha_vib);
+        s.end();
+      }
+      s.end();
+    }
+    s.end();
+  }
   if (c.surface.md_kernel) {
     s.begin("md_kernel");
     s.str("file", c.surface.md_kernel->resolved_file.string());

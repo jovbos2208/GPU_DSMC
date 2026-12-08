@@ -204,17 +204,13 @@ void parse_gas(const YAML::Node& n, GasSection& out, Issues& is) {
   if (auto s = child(n, "species", p, is, Need::Required)) parse_species(*s, p + ".species", out.species, is);
 }
 
-void parse_surface_block(const YAML::Node& n, const std::string& p, const fs::path& base_dir, SurfaceSection& out,
-                         Issues& is) {
-  if (!check_map(n, p, {"model", "temperature_K", "maxwell", "cll", "md_kernel"}, is)) return;
-  const auto model = get_enum(n, "model", p, is, Need::Required, kGsi);
-  if (model) out.model = *model;
-  if (auto v = get_double_in(n, "temperature_K", p, is, Need::Required, kPositive)) out.temperature_K = *v;
-
+// maxwell / cll blocks of a surface model (section or per-species override).
+void parse_model_blocks(const YAML::Node& n, const std::string& p, const std::optional<GSIModel>& model,
+                        std::optional<MaxwellParameters>& maxwell, std::optional<CLLParameters>& cll, Issues& is) {
   if (auto m = child(n, "maxwell", p, is, Need::Optional)) {
     const std::string mp = p + ".maxwell";
     if (check_map(*m, mp, {"diffuse_fraction"}, is)) {
-      if (auto v = get_double_in(*m, "diffuse_fraction", mp, is, Need::Required, kUnitInterval)) out.maxwell = MaxwellParameters{*v};
+      if (auto v = get_double_in(*m, "diffuse_fraction", mp, is, Need::Required, kUnitInterval)) maxwell = MaxwellParameters{*v};
     }
   } else if (model == GSIModel::Maxwell) {
     is.add(p + ".maxwell", "required when model is 'maxwell'", &n);
@@ -227,10 +223,41 @@ void parse_surface_block(const YAML::Node& n, const std::string& p, const fs::pa
       const auto st = get_double_in(*c, "sigma_t", cp, is, Need::Required, Range{0.0, 2.0});
       const auto ar = get_double_in(*c, "alpha_rot", cp, is, Need::Optional, kUnitInterval);
       const auto av = get_double_in(*c, "alpha_vib", cp, is, Need::Optional, kUnitInterval);
-      if (an && st) out.cll = CLLParameters{*an, *st, ar.value_or(*an), av.value_or(*an)};
+      if (an && st) cll = CLLParameters{*an, *st, ar.value_or(*an), av.value_or(*an)};
     }
   } else if (model == GSIModel::CLL) {
     is.add(p + ".cll", "required when model is 'cll'", &n);
+  }
+}
+
+void parse_surface_block(const YAML::Node& n, const std::string& p, const fs::path& base_dir, SurfaceSection& out,
+                         Issues& is) {
+  if (!check_map(n, p, {"model", "temperature_K", "maxwell", "cll", "md_kernel", "species"}, is)) return;
+  const auto model = get_enum(n, "model", p, is, Need::Required, kGsi);
+  if (model) out.model = *model;
+  if (auto v = get_double_in(n, "temperature_K", p, is, Need::Required, kPositive)) out.temperature_K = *v;
+
+  parse_model_blocks(n, p, model, out.maxwell, out.cll, is);
+
+  if (auto sn = child(n, "species", p, is, Need::Optional)) {
+    const std::string sp = p + ".species";
+    if (!sn->IsMap()) {
+      is.add(sp, "must be a map species name -> {model, maxwell|cll}", &*sn);
+    } else {
+      for (auto it = sn->begin(); it != sn->end(); ++it) {
+        const std::string name = it->first.as<std::string>();
+        const std::string np = sp + "." + name;
+        if (!check_map(it->second, np, {"model", "maxwell", "cll"}, is)) continue;
+        SpeciesSurfaceModel m;
+        m.species = name;
+        const auto mm = get_enum(it->second, "model", np, is, Need::Required, kGsi);
+        if (mm) m.model = *mm;
+        parse_model_blocks(it->second, np, mm, m.maxwell, m.cll, is);
+        for (const auto& o : out.species_models)
+          if (o.species == name) is.add(np, "species given twice", &it->first);
+        if (mm) out.species_models.push_back(m);
+      }
+    }
   }
 
   if (auto m = child(n, "md_kernel", p, is, Need::Optional)) {
@@ -475,6 +502,16 @@ SimulationConfig parse_root(const YAML::Node& root, const fs::path& base_dir) {
     for (const auto& sp : cfg.gas.species) has_o = has_o || sp.name == "O";
     if (!cfg.gas.species.empty() && !has_o)
       is.add("surface.md_kernel", "applies to atomic oxygen, but gas.species has no 'O'");
+  }
+
+  // Per-species surface models: only for species of the gas; not for O with an MD kernel.
+  for (const auto& m : cfg.surface.species_models) {
+    bool in_gas = false;
+    for (const auto& sp : cfg.gas.species) in_gas = in_gas || sp.name == m.species;
+    if (!cfg.gas.species.empty() && !in_gas)
+      is.add("surface.species." + m.species, "is not a species of gas.species");
+    if (cfg.surface.md_kernel && m.species == "O")
+      is.add("surface.species.O", "atomic oxygen uses surface.md_kernel; remove one of the two");
   }
 
   // Cross-field checks need valid individual fields.

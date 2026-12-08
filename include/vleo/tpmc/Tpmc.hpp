@@ -32,14 +32,28 @@ namespace vleo {
 // Surface interaction for the transport kernel: per-material GSI parameters.
 // With an MD kernel (surface.md_kernel, TPMC only) atomic oxygen scatters by
 // the kernel and all other species by the Maxwell/CLL model.
+// Per-species overrides (surface.species.<name>) replace model and
+// accommodation coefficients for that species; wall temperature and wall
+// velocity stay those of the material.
 struct GsiInteraction {
   Kokkos::View<const SurfaceProperties*> properties;  // indexed by material id
   Kokkos::View<const std::uint32_t*> material;         // per triangle
   MdKernelDevice md;                                    // disabled unless configured
+  Kokkos::View<const int*> species_override;           // per species index: -1 or index into override_properties
+  Kokkos::View<const SurfaceProperties*> override_properties;
 
   KOKKOS_INLINE_FUNCTION InteractionResult operator()(const SurfaceEvent& e, RandomStream& rng) const {
-    const SurfaceProperties& sp = properties(material(e.triangle));
+    SurfaceProperties sp = properties(material(e.triangle));
     if (md.applies(e.species)) return md.scatter(e, sp.wall_velocity, sp.temperature_K, rng);
+    if (e.species < species_override.extent(0) && species_override(e.species) >= 0) {
+      const SurfaceProperties& o = override_properties(species_override(e.species));
+      sp.model = o.model;
+      sp.diffuse_fraction = o.diffuse_fraction;
+      sp.alpha_n = o.alpha_n;
+      sp.sigma_t = o.sigma_t;
+      sp.alpha_rot = o.alpha_rot;
+      sp.alpha_vib = o.alpha_vib;
+    }
     const ScatteringResult r =
         scatter_particle(e.velocity_in, sp.wall_velocity, e.normal_gas, e.modes, e.e_rot_in, e.e_vib_in, sp, rng);
     return {r.velocity_out, r.e_rot_out, r.e_vib_out};
@@ -48,6 +62,10 @@ struct GsiInteraction {
 };
 
 SurfaceProperties make_surface_properties(const SurfaceSection& s);
+
+// Uploads the per-species surface models of cfg.surface.species_models to gsi
+// (species indices follow cfg.gas.species; n_species >= that count).
+void set_species_surface_models(GsiInteraction& gsi, const SimulationConfig& cfg, std::size_t n_species);
 
 // Device data of the gas species (mass, internal modes, relaxation probabilities).
 std::vector<SpeciesModes> make_species_modes(const GasSection& gas);

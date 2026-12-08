@@ -7,6 +7,10 @@ scheme in [docs/development.md](docs/development.md#versioning).
 ## [Unreleased]
 
 ### Added
+- Per-species gas-surface models `surface.species.<name>` (TPMC and DSMC):
+  model (`maxwell` | `cll`) and coefficients per gas species, e.g. N2 with its
+  own CLL coefficients; the section's model applies to all other species.
+  Combines with `surface.md_kernel` (O uses the kernel).
 - MD scattering kernel for atomic oxygen (TPMC, `surface.md_kernel`,
   [docs/md_kernel.md](docs/md_kernel.md)): tabulated MD impacts per incidence
   angle with 0..k O/O2 fragments; adsorption ends a history (new status

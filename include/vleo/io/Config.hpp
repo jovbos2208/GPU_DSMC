@@ -103,12 +103,22 @@ struct MdKernelParameters {
   std::filesystem::path resolved_file;  // absolute (relative to the file that names it)
 };
 
+// Per-species override of the gas-surface model (surface.species.<name>);
+// the wall temperature is the one of the section.
+struct SpeciesSurfaceModel {
+  std::string species;
+  GSIModel model = GSIModel::Maxwell;
+  std::optional<MaxwellParameters> maxwell;  // set if model == Maxwell
+  std::optional<CLLParameters> cll;          // set if model == CLL
+};
+
 struct SurfaceSection {
   GSIModel model = GSIModel::Maxwell;
   double temperature_K = 0.0;
   std::optional<MaxwellParameters> maxwell;  // always set if model == Maxwell
   std::optional<CLLParameters> cll;          // always set if model == CLL
   std::optional<MdKernelParameters> md_kernel;
+  std::vector<SpeciesSurfaceModel> species_models;  // in input order
   std::filesystem::path material_file;       // empty unless loaded via surface.material_file
 };
 

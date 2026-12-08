@@ -18,7 +18,9 @@ surface:
     file: ../kernels/al2o3_ao_8kms.txt   # relative to the file that names it
 ```
 
-Checks: `simulation.mode` must be `tpmc`, `gas.species` must contain `O`, and the
+Other species can get their own Maxwell/CLL coefficients with
+`surface.species.<name>` (docs/configuration.md), e.g. N2 while no N2 kernel
+exists. Checks: `simulation.mode` must be `tpmc`, `gas.species` must contain `O`, and the
 file must exist. O2 fragments use the O2 species data; if O2 is not part of the
 gas it gets an extra species index used only by the transport (no inflow).
 

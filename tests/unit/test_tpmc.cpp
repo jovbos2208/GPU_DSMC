@@ -22,6 +22,7 @@
 #include "vleo/core/Species.hpp"
 #include "vleo/geometry/Primitives.hpp"
 #include "vleo/io/ConfigParser.hpp"
+#include "vleo/io/ConfigWriter.hpp"
 #include "vleo/tpmc/Results.hpp"
 #include "vleo/tpmc/Tpmc.hpp"
 
@@ -666,4 +667,82 @@ TEST_CASE("MD kernel: configuration checks", "[tpmc][md_kernel][config]") {
   CHECK_THROWS_WITH(make_problem(unit_plate(), md_surface_yaml(kernel.parent_path() / "missing.txt"), u, 900.0,
                                  "    O: 1.0\n", tpmc_yaml(1000, 1000), false),
                     Catch::Matchers::ContainsSubstring("cannot open"));
+}
+
+// ---------------------------------------------------------------------------
+// Per-species surface models (surface.species.<name>)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("Per-species surface models: each species follows its own model", "[tpmc][physics][plate][species_gsi]") {
+  // base: Maxwell diffuse; He: specular override. With an MD kernel the O part
+  // is fully adsorbed and He keeps its override.
+  const bool with_md = GENERATE(false, true);
+  INFO("MD kernel for O: " << with_md);
+  const double a = 35.0 * constants::pi / 180.0, V = 7500.0, T = 900.0, Tw = 300.0;
+  const Vec3 u(-V * std::cos(a), 0.0, -V * std::sin(a));
+  std::string surf = maxwell_yaml(1.0, Tw) + "  species:\n    He:\n      model: maxwell\n      maxwell:\n"
+                                             "        diffuse_fraction: 0.0\n";
+  if (with_md) surf += "  md_kernel:\n    file: " + write_kernel("adsorbing.txt", kAdsorbingKernel).string() + "\n";
+  Problem p = make_problem(unit_plate(), surf, u, T, "    O: 0.6\n    He: 0.4\n", tpmc_yaml(2000000, 500000), false);
+  REQUIRE(p.cfg.surface.species_models.size() == 1);
+  const TpmcResult r = run_tpmc(p.cfg, p.geometry, p.inflow);
+  REQUIRE(r.counters.balanced());
+  CHECK(r.counters.lost_inside_body + r.counters.invalid == 0);
+
+  Vec3 F;
+  double Q = 0;
+  for (const auto& sp : p.cfg.gas.species) {
+    const double nd = p.cfg.gas.number_density_m3 * sp.mole_fraction;
+    for (const Vec3& nrm : {Vec3(0, 0, 1), Vec3(0, 0, -1)}) {
+      if (sp.name == "He") {
+        F += plate_maxwell(nrm, u, nd, T, sp.mass_kg, 0.0, Tw).force;  // specular: no heat
+      } else if (with_md) {
+        const SideFlux f = side_flux(nrm, u, nd, T, sp.mass_kg);
+        F += -f.P_i * nrm + f.tau_i;
+        Q += f.E_i;
+      } else {
+        const PlateResult pr = plate_maxwell(nrm, u, nd, T, sp.mass_kg, 1.0, Tw);
+        F += pr.force;
+        Q += pr.heat;
+      }
+    }
+  }
+  const auto& e = r.estimates;
+  const double floor = 1e-12 * norm(F);
+  check_stat(e.force_N[0], F.x, "F_x", floor);
+  check_stat(e.force_N[1], F.y, "F_y", floor);
+  check_stat(e.force_N[2], F.z, "F_z", floor);
+  check_stat(e.heat_rate_W, Q, "Q");
+}
+
+TEST_CASE("Per-species surface models: configuration checks", "[tpmc][config][species_gsi]") {
+  const Vec3 u(-7500, 0, 0);
+  const std::string base = cll_yaml(0.9, 0.9);
+  // accepted, round trip through the resolved configuration
+  Problem p = make_problem(unit_plate(), base + "  species:\n    N2:\n      model: cll\n      cll:\n        alpha_n: 0.5\n"
+                                                "        sigma_t: 0.7\n",
+                           u, 900.0, "    O: 0.7\n    N2: 0.3\n", tpmc_yaml(1000, 1000), false);
+  REQUIRE(p.cfg.surface.species_models.size() == 1);
+  const auto& m = p.cfg.surface.species_models[0];
+  CHECK(m.species == "N2");
+  CHECK(m.model == GSIModel::CLL);
+  CHECK(m.cll->alpha_n == 0.5);
+  CHECK(m.cll->sigma_t == 0.7);
+  CHECK(m.cll->alpha_rot == 0.5);  // default alpha_n
+  const SimulationConfig again = parse_simulation_config(to_resolved_yaml(p.cfg), fs::temp_directory_path());
+  REQUIRE(again.surface.species_models.size() == 1);
+  CHECK(again.surface.species_models[0].cll->sigma_t == 0.7);
+
+  auto bad = [&](const std::string& extra, const std::string& gas) {
+    return make_problem(unit_plate(), base + extra, u, 900.0, gas, tpmc_yaml(1000, 1000), false);
+  };
+  CHECK_THROWS_WITH(bad("  species:\n    He:\n      model: maxwell\n      maxwell:\n        diffuse_fraction: 1\n",
+                        "    O: 1.0\n"),
+                    Catch::Matchers::ContainsSubstring("is not a species of gas.species"));
+  CHECK_THROWS_WITH(bad("  species:\n    O:\n      model: cll\n", "    O: 1.0\n"),
+                    Catch::Matchers::ContainsSubstring("required when model is 'cll'"));
+  CHECK_THROWS_WITH(bad("  species:\n    O:\n      model: maxwell\n      maxwell:\n        diffuse_fraction: 1\n"
+                        "  md_kernel:\n    file: " + write_kernel("adsorbing.txt", kAdsorbingKernel).string() + "\n",
+                        "    O: 1.0\n"),
+                    Catch::Matchers::ContainsSubstring("uses surface.md_kernel"));
 }

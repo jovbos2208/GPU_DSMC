@@ -28,6 +28,35 @@ SurfaceProperties make_surface_properties(const SurfaceSection& s) {
   return p;
 }
 
+void set_species_surface_models(GsiInteraction& gsi, const SimulationConfig& cfg, std::size_t n_species) {
+  const auto& models = cfg.surface.species_models;
+  if (models.empty()) return;
+  std::vector<int> map(n_species, -1);
+  std::vector<SurfaceProperties> props;
+  for (const auto& m : models) {
+    for (std::size_t i = 0; i < cfg.gas.species.size(); ++i) {
+      if (cfg.gas.species[i].name != m.species) continue;
+      SurfaceSection sec;
+      sec.model = m.model;
+      sec.temperature_K = cfg.surface.temperature_K;
+      sec.maxwell = m.maxwell;
+      sec.cll = m.cll;
+      map[i] = static_cast<int>(props.size());
+      props.push_back(make_surface_properties(sec));
+    }
+  }
+  Kokkos::View<int*> dm("species_override", map.size());
+  Kokkos::View<SurfaceProperties*> dp("override_properties", props.size());
+  auto hm = Kokkos::create_mirror_view(dm);
+  auto hp = Kokkos::create_mirror_view(dp);
+  for (std::size_t i = 0; i < map.size(); ++i) hm(i) = map[i];
+  for (std::size_t i = 0; i < props.size(); ++i) hp(i) = props[i];
+  Kokkos::deep_copy(dm, hm);
+  Kokkos::deep_copy(dp, hp);
+  gsi.species_override = dm;
+  gsi.override_properties = dp;
+}
+
 std::vector<SpeciesModes> make_species_modes(const GasSection& gas) {
   std::vector<SpeciesModes> v;
   for (const auto& sp : gas.species) {
@@ -163,6 +192,7 @@ TpmcResult run_tpmc(const SimulationConfig& cfg, const Geometry& geometry, const
   setup.seed = cfg.simulation.random_seed;
   setup.max_interactions = cfg.tpmc.max_reflections;
   setup.weight = inflow.total_rate_per_s / static_cast<double>(target);
+  set_species_surface_models(gsi, cfg, masses.size());
   setup.species_mass = to_device(masses, "species_mass");
   setup.species_modes = to_device(modes, "species_modes");
   setup.tally.history = Kokkos::View<double**, Kokkos::LayoutLeft>("history_tallies", local_batch, kHistoryTallies);

@@ -1616,6 +1616,7 @@ DsmcSimulation::DsmcSimulation(const SimulationConfig& cfg, const Geometry& geom
 
   std::vector<double> masses;
   for (const auto& sp : cfg.gas.species) masses.push_back(sp.mass_kg);
+  set_species_surface_models(s.gsi, cfg, masses.size());
   s.mass = to_device(masses, "dsmc_species_mass");
   s.modes = to_device(make_species_modes(cfg.gas), "dsmc_species_modes");
   s.nsp = static_cast<int>(cfg.gas.species.size());
