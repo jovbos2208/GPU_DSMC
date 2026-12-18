@@ -37,10 +37,12 @@ constexpr std::array<EnumEntry<CollisionKernelMode>, 4> kCollKernel{{{"automatic
                                                                    {"hybrid", CollisionKernelMode::Hybrid}}};
 constexpr std::array<EnumEntry<DomainBoundary>, 2> kBoundary{
     {{"open", DomainBoundary::Open}, {"specular", DomainBoundary::Specular}}};
-constexpr std::array<EnumEntry<FaceType>, 4> kFaceTypes{{{"specular", FaceType::Specular},
+constexpr std::array<EnumEntry<DsmcDimension>, 2> kDimension{{{"3d", DsmcDimension::ThreeD}, {"axisymmetric", DsmcDimension::Axisymmetric}}};
+constexpr std::array<EnumEntry<FaceType>, 5> kFaceTypes{{{"specular", FaceType::Specular},
                                                          {"periodic", FaceType::Periodic},
                                                          {"wall", FaceType::Wall},
-                                                         {"inflow", FaceType::Inflow}}};
+                                                         {"inflow", FaceType::Inflow},
+                                                         {"outflow", FaceType::Outflow}}};
 constexpr std::array<EnumEntry<ParameterMode>, 2> kParamMode{
     {{"automatic", ParameterMode::Automatic}, {"fixed", ParameterMode::Fixed}}};
 constexpr std::array<EnumEntry<ConvergenceQuantity>, 7> kConvQuantities{{{"C_D", ConvergenceQuantity::CD},
@@ -386,6 +388,235 @@ void parse_mode_value(const YAML::Node& n, const std::string& p, std::string_vie
   }
 }
 
+// species: {H2: 0.9, H2_jet: 0.1} (composition of an inflow; the names are checked against gas.species later).
+void parse_shares(const YAML::Node& v, const std::string& p, SpeciesShares& out, Issues& is) {
+  const YAML::Node sp = v["species"];
+  if (!sp.IsDefined()) return;
+  if (!sp.IsMap() || sp.size() == 0) {
+    is.add(p + ".species", "must be a non-empty mapping species: fraction", &sp);
+    return;
+  }
+  double sum = 0.0;
+  for (auto it = sp.begin(); it != sp.end(); ++it) {
+    const auto x = scalar_to_double(it->second);
+    if (!x || !(*x >= 0.0)) {
+      is.add(p + ".species." + it->first.as<std::string>(), "fraction must be a real number >= 0", &it->second);
+      continue;
+    }
+    sum += *x;
+    out.emplace_back(it->first.as<std::string>(), *x);
+  }
+  if (!(sum > 0.0)) is.add(p + ".species", "the fractions must not all be zero", &sp);
+}
+
+// Tangential ranges of a patch or emitter: range: {y: [lo, hi], z: [lo, hi]} (the axis along the normal is not allowed).
+void parse_ranges(const YAML::Node& v, const std::string& p, int normal_axis, Vec3& lo, Vec3& hi, Issues& is) {
+  const YAML::Node r = v["range"];
+  if (!r.IsDefined()) return;
+  if (!check_map(r, p + ".range", {"x", "y", "z"}, is)) return;
+  static constexpr const char* kAxes[3] = {"x", "y", "z"};
+  for (int a = 0; a < 3; ++a) {
+    const YAML::Node q = r[kAxes[a]];
+    if (!q.IsDefined()) continue;
+    const std::string qp = p + ".range." + kAxes[a];
+    if (a == normal_axis) {
+      is.add(qp, "the range along the normal of the patch is not allowed", &q);
+      continue;
+    }
+    if (!q.IsSequence() || q.size() != 2) {
+      is.add(qp, "must be [lower, upper]", &q);
+      continue;
+    }
+    const auto l = scalar_to_double(q[0]);
+    const auto u = scalar_to_double(q[1]);
+    if (!l || !u || !(*l < *u)) {
+      is.add(qp, "must be two real numbers with lower < upper", &q);
+      continue;
+    }
+    lo[a] = *l;
+    hi[a] = *u;
+  }
+}
+
+// Shared inflow state of patches and emitters.
+void parse_state(const YAML::Node& v, const std::string& p, double& T, double& n, Vec3& u, SpeciesShares& sh,
+                 Issues& is) {
+  if (auto x = get_double_in(v, "temperature_K", p, is, Need::Required, kPositive)) T = *x;
+  if (auto x = get_double_in(v, "number_density_m3", p, is, Need::Required, kPositive)) n = *x;
+  if (auto x = get_vec3(v, "velocity_mps", p, is, Need::Optional)) u = *x;
+  parse_shares(v, p, sh, is);
+}
+
+// dsmc.cell_size_profile: {x: [[position, size], ...], y: [...], z: [...]} (>= 2 breakpoints, positions increasing)
+void parse_size_profile(const YAML::Node& n, const std::string& p, DSMCSection& out, Issues& is) {
+  if (!check_map(n, p, {"x", "y", "z"}, is)) return;
+  static constexpr const char* kAxes[3] = {"x", "y", "z"};
+  for (int a = 0; a < 3; ++a) {
+    const YAML::Node q = n[kAxes[a]];
+    if (!q.IsDefined()) continue;
+    const std::string qp = p + "." + kAxes[a];
+    if (!q.IsSequence() || q.size() < 2) {
+      is.add(qp, "must be a list of at least two [position, size] pairs", &q);
+      continue;
+    }
+    std::vector<std::array<double, 2>> prof;
+    bool ok = true;
+    for (std::size_t i = 0; i < q.size(); ++i) {
+      const YAML::Node e = q[i];
+      const auto pos = e.IsSequence() && e.size() == 2 ? scalar_to_double(e[0]) : std::nullopt;
+      const auto sz = e.IsSequence() && e.size() == 2 ? scalar_to_double(e[1]) : std::nullopt;
+      if (!pos || !sz || !(*sz > 0.0) || (!prof.empty() && !(*pos > prof.back()[0]))) {
+        is.add(qp + "[" + std::to_string(i) + "]", "must be [position, size] with size > 0 and increasing positions", &e);
+        ok = false;
+        break;
+      }
+      prof.push_back({*pos, *sz});
+    }
+    if (ok) out.cell_size_profile[static_cast<std::size_t>(a)] = prof;
+  }
+}
+
+// dsmc.weights: {radial, reference_radius_m, reference_weight, regions: {name: {x: [lo, hi], y: [...], z: [...], factor}}}
+void parse_weights(const YAML::Node& n, const std::string& p, DSMCSection& out, Issues& is) {
+  if (!check_map(n, p, {"radial", "reference_radius_m", "reference_weight", "regions"}, is)) return;
+  WeightingSection& w = out.weights;
+  if (auto v = get_bool(n, "radial", p, is, Need::Optional)) w.radial = *v;
+  if (auto v = get_double_in(n, "reference_radius_m", p, is, Need::Optional, kPositive)) w.reference_radius_m = *v;
+  if (auto v = get_double_in(n, "reference_weight", p, is, Need::Optional, kPositive)) w.reference_weight = *v;
+  if (auto r = child(n, "regions", p, is, Need::Optional)) {
+    if (!r->IsMap()) {
+      is.add(p + ".regions", "must be a mapping name: {...}", &*r);
+      return;
+    }
+    for (auto it = r->begin(); it != r->end(); ++it) {
+      const YAML::Node v = it->second;
+      const std::string rp = p + ".regions." + it->first.as<std::string>();
+      if (!check_map(v, rp, {"x", "y", "z", "factor"}, is)) continue;
+      WeightRegion reg;
+      reg.name = it->first.as<std::string>();
+      if (auto f = get_double_in(v, "factor", rp, is, Need::Required, kPositive)) reg.factor = *f;
+      static constexpr const char* kAxes[3] = {"x", "y", "z"};
+      for (int a = 0; a < 3; ++a) {
+        const YAML::Node q = v[kAxes[a]];
+        if (!q.IsDefined()) continue;
+        if (!q.IsSequence() || q.size() != 2) {
+          is.add(rp + "." + kAxes[a], "must be [lower, upper]", &q);
+          continue;
+        }
+        const auto l = scalar_to_double(q[0]);
+        const auto u = scalar_to_double(q[1]);
+        if (!l || !u || !(*l < *u)) {
+          is.add(rp + "." + kAxes[a], "must be two real numbers with lower < upper", &q);
+          continue;
+        }
+        reg.range_lo[a] = *l;
+        reg.range_hi[a] = *u;
+      }
+      w.regions.push_back(reg);
+    }
+  }
+}
+
+// dsmc.patches: mapping name: {face, type, range, ...}: part of a box face with its own type.
+void parse_patches(const YAML::Node& n, const std::string& p, DSMCSection& out, Issues& is) {
+  if (!n.IsMap()) {
+    is.add(p, "must be a mapping name: {...}", &n);
+    return;
+  }
+  for (auto it = n.begin(); it != n.end(); ++it) {
+    const YAML::Node v = it->second;
+    const std::string pp = p + "." + it->first.as<std::string>();
+    if (!check_map(v, pp,
+                   {"face", "type", "range", "temperature_K", "velocity_mps", "number_density_m3", "species"},
+                   is))
+      continue;
+    DomainPatch d;
+    d.name = it->first.as<std::string>();
+    bool face_ok = false;
+    if (auto f = get_string(v, "face", pp, is, Need::Required)) {
+      for (std::size_t k = 0; k < 6; ++k)
+        if (*f == kFaceNames[k]) {
+          d.face = static_cast<int>(k);
+          face_ok = true;
+        }
+      if (!face_ok) is.add(pp + ".face", "must be one of x_min, x_max, y_min, y_max, z_min, z_max");
+    }
+    const auto t = get_enum(v, "type", pp, is, Need::Required, kFaceTypes);
+    if (!t || !face_ok) continue;
+    d.type = *t;
+    if (d.type == FaceType::Periodic) {
+      is.add(pp + ".type", "periodic is not possible for a patch");
+      continue;
+    }
+    parse_ranges(v, pp, d.face / 2, d.range_lo, d.range_hi, is);
+    if (d.type == FaceType::Inflow) {
+      parse_state(v, pp, d.temperature_K, d.number_density_m3, d.velocity_mps, d.species, is);
+    } else if (d.type == FaceType::Wall) {
+      if (auto T = get_double_in(v, "temperature_K", pp, is, Need::Required, kPositive)) d.temperature_K = *T;
+      if (auto u = get_vec3(v, "velocity_mps", pp, is, Need::Optional)) {
+        if ((*u)[d.face / 2] != 0.0)
+          is.add(pp + ".velocity_mps", "must be tangential to the face (component along the face normal = 0)");
+        else
+          d.velocity_mps = *u;
+      }
+    } else if (v["temperature_K"].IsDefined() || v["velocity_mps"].IsDefined() || v["number_density_m3"].IsDefined() ||
+               v["species"].IsDefined()) {
+      is.add(pp, "temperature_K, velocity_mps, number_density_m3 and species are only allowed for 'wall' and 'inflow'");
+    }
+    if (out.patches.size() >= 8) {
+      is.add(p, "at most 8 patches");
+      break;
+    }
+    out.patches.push_back(d);
+  }
+}
+
+// dsmc.emitters: mapping name: {axis, direction, position_m, range, temperature_K, number_density_m3, velocity_mps, species}.
+void parse_emitters(const YAML::Node& n, const std::string& p, DSMCSection& out, Issues& is) {
+  if (!n.IsMap()) {
+    is.add(p, "must be a mapping name: {...}", &n);
+    return;
+  }
+  for (auto it = n.begin(); it != n.end(); ++it) {
+    const YAML::Node v = it->second;
+    const std::string pp = p + "." + it->first.as<std::string>();
+    if (!check_map(v, pp,
+                   {"axis", "direction", "position_m", "range", "temperature_K", "velocity_mps",
+                    "number_density_m3", "species"},
+                   is))
+      continue;
+    DomainEmitter d;
+    d.name = it->first.as<std::string>();
+    bool axis_ok = false;
+    if (auto a = get_string(v, "axis", pp, is, Need::Required)) {
+      if (*a == "x" || *a == "y" || *a == "z") {
+        d.axis = *a == "x" ? 0 : (*a == "y" ? 1 : 2);
+        axis_ok = true;
+      } else {
+        is.add(pp + ".axis", "must be x, y or z");
+      }
+    }
+    if (auto a = get_string(v, "direction", pp, is, Need::Required)) {
+      if (*a == "+" || *a == "plus" || *a == "+1")
+        d.direction = 1;
+      else if (*a == "-" || *a == "minus" || *a == "-1")
+        d.direction = -1;
+      else
+        is.add(pp + ".direction", "must be '+' or '-' (emission along or against the axis)");
+    }
+    if (auto x = get_double_in(v, "position_m", pp, is, Need::Required, Range{-kInf, kInf, false, false}))
+      d.position_m = *x;
+    if (!axis_ok) continue;
+    parse_ranges(v, pp, d.axis, d.range_lo, d.range_hi, is);
+    parse_state(v, pp, d.temperature_K, d.number_density_m3, d.velocity_mps, d.species, is);
+    if (out.emitters.size() >= 8) {
+      is.add(p, "at most 8 emitters");
+      break;
+    }
+    out.emitters.push_back(d);
+  }
+}
+
 // dsmc.faces: per-face boundaries of the closed box. A face is either a
 // scalar (specular | periodic) or a map {type, temperature_K, velocity_mps,
 // number_density_m3, fill_depth_m}.
@@ -406,7 +637,8 @@ void parse_faces(const YAML::Node& n, const std::string& p, DSMCSection& out, Is
       }
       face.type = *t;
     } else {
-      if (!check_map(v, fp, {"type", "temperature_K", "velocity_mps", "number_density_m3", "fill_depth_m"}, is))
+      if (!check_map(v, fp, {"type", "temperature_K", "velocity_mps", "number_density_m3", "fill_depth_m", "species"},
+                     is))
         continue;
       const auto t = get_enum(v, "type", fp, is, Need::Required, kFaceTypes);
       if (!t) continue;
@@ -427,6 +659,7 @@ void parse_faces(const YAML::Node& n, const std::string& p, DSMCSection& out, Is
         if (auto u = get_vec3(v, "velocity_mps", fp, is, Need::Optional)) face.velocity_mps = *u;
         if (auto d = get_double_in(v, "fill_depth_m", fp, is, Need::Optional, Range{0.0, kInf, true, false}))
           face.fill_depth_m = *d;
+        parse_shares(v, fp, face.species, is);
       } else if (v["temperature_K"].IsDefined() || v["velocity_mps"].IsDefined()) {
         is.add(fp, "temperature_K and velocity_mps are only allowed for type 'wall' or 'inflow'");
       }
@@ -458,7 +691,7 @@ void parse_dsmc(const YAML::Node& n, DSMCSection& out, Issues& is) {
                  {"collision_model", "timestep_mode", "timestep_s", "cell_size_mode", "cell_size_m", "cell_size_pilot",
                   "particles_per_cell_target", "warmup_steps", "sample_steps", "blocks", "max_particles",
                   "dt_DSMCState_out", "state_sample_every", "boundary", "collision_kernel", "collision_team_size",
-                  "reorder_interval", "faces"},
+                  "reorder_interval", "faces", "patches", "emitters", "dimension", "weights", "cell_size_profile"},
                  is))
     return;
   if (auto v = get_enum(n, "collision_model", p, is, Need::Optional, kCollision)) out.collision_model = *v;
@@ -505,11 +738,24 @@ void parse_dsmc(const YAML::Node& n, DSMCSection& out, Issues& is) {
       out.state_sample_every = static_cast<std::uint32_t>(*v);
   }
   if (auto v = get_enum(n, "boundary", p, is, Need::Optional, kBoundary)) out.boundary = *v;
+  if (auto v = get_enum(n, "dimension", p, is, Need::Optional, kDimension)) out.dimension = *v;
   if (auto f = child(n, "faces", p, is, Need::Optional)) {
     if (out.boundary != DomainBoundary::Specular)
       is.add(p + ".faces", "only allowed with dsmc.boundary: specular (closed box without inflow)");
     else
       parse_faces(*f, p + ".faces", out, is);
+  }
+  if (auto w = child(n, "weights", p, is, Need::Optional)) parse_weights(*w, p + ".weights", out, is);
+  if (auto w = child(n, "cell_size_profile", p, is, Need::Optional)) parse_size_profile(*w, p + ".cell_size_profile", out, is);
+  for (const char* key : {"patches", "emitters"}) {
+    if (auto f = child(n, key, p, is, Need::Optional)) {
+      if (out.boundary != DomainBoundary::Specular)
+        is.add(p + "." + key, "only allowed with dsmc.boundary: specular (closed box without free-stream inflow)");
+      else if (std::string(key) == "patches")
+        parse_patches(*f, p + ".patches", out, is);
+      else
+        parse_emitters(*f, p + ".emitters", out, is);
+    }
   }
   if (auto v = get_enum(n, "collision_kernel", p, is, Need::Optional, kCollKernel)) out.collision_kernel = *v;
   if (auto v = get_uint64(n, "reorder_interval", p, is, Need::Optional)) out.reorder_interval = *v;
@@ -603,6 +849,25 @@ SimulationConfig parse_root(const YAML::Node& root, const fs::path& base_dir) {
     if (cfg.gas.species.size() > 8) is.add("gas.species", "DSMC supports at most 8 species");
     for (const auto& sp : cfg.gas.species)
       if (!sp.vhs.available) is.add("gas.species." + sp.name, "no VHS collision data for DSMC");
+    for (const auto& pr : cfg.dsmc.cell_size_profile)
+      if (!pr.empty() && cfg.dsmc.cell_size_mode == ParameterMode::Automatic)
+        is.add("dsmc.cell_size_profile", "needs cell_size_mode: fixed (cell_size_m is the size of the axes without a profile)");
+    if (cfg.dsmc.weights.radial && cfg.dsmc.dimension != DsmcDimension::Axisymmetric)
+      is.add("dsmc.weights.radial", "only allowed with dsmc.dimension: axisymmetric");
+    if (cfg.dsmc.weights.variable() && cfg.dsmc.boundary != DomainBoundary::Specular)
+      is.add("dsmc.weights", "variable weights need dsmc.boundary: specular (faces, patches and emitters)");
+    // compositions of inflows (faces, patches, emitters) name species of gas.species
+    auto check_shares = [&](const SpeciesShares& sh, const std::string& where) {
+      for (const auto& [name, x] : sh) {
+        const bool known = std::any_of(cfg.gas.species.begin(), cfg.gas.species.end(),
+                                       [&](const SpeciesFraction& g) { return g.name == name; });
+        if (!known) is.add(where + ".species." + name, "species is not listed in gas.species");
+      }
+    };
+    for (std::size_t f = 0; f < 6; ++f)
+      if (cfg.dsmc.faces[f]) check_shares(cfg.dsmc.faces[f]->species, "dsmc.faces." + std::string(kFaceNames[f]));
+    for (const auto& pt : cfg.dsmc.patches) check_shares(pt.species, "dsmc.patches." + pt.name);
+    for (const auto& em : cfg.dsmc.emitters) check_shares(em.species, "dsmc.emitters." + em.name);
   }
 
   // Cross-field checks need valid individual fields.

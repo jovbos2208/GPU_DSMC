@@ -88,6 +88,13 @@ struct InflowChannel {
   double theta_v = 0.0;
   double temperature = 0.0;
   Vec3 bulk;                  // drift velocity of the Maxwellian (tangential components of entering molecules)
+  // Part of a face or a plane inside the box (patches and emitters, M7.2): the molecules start on the
+  // rectangle [plo, phi] (tangential axes) at coordinate `plane` along the axis of `face`.
+  bool in_plane = false;
+  bool axisymmetric = false;  // y is the radius: positions on rings (normal x) or cylinders (normal y), z = 0
+  double plane = 0.0;
+  Vec3 plo, phi;
+  int tally = -1;             // index of the boundary-flux tally of this channel (-1: none)
 };
 
 struct InflowModel {
@@ -102,6 +109,13 @@ struct InflowModel {
   // (DSMC inflow faces, docs/dsmc.md section 11.1). May have zero rate.
   static InflowModel create_face(const Domain& domain, const GasSection& gas, int face, double number_density_m3,
                                  double temperature_K, const Vec3& velocity_mps);
+  // Channels of a rectangle on a face or inside the box (patch / emitter, M7.2): face = 2 axis + (0: particles
+  // move along +axis, 1: along -axis), the rectangle [plo, phi] (tangential axes) lies at coordinate `plane`.
+  // `shares` has one entry per species of `gas` (empty: the mole fractions of `gas`), `tally` marks the channels.
+  static InflowModel create_rect(const Domain& domain, const GasSection& gas, int face, double plane, const Vec3& plo,
+                                 const Vec3& phi, double number_density_m3, double temperature_K,
+                                 const Vec3& velocity_mps, const std::vector<double>& shares, int tally,
+                                 bool axisymmetric = false);
 };
 
 struct InflowSample {
@@ -149,10 +163,19 @@ struct DeviceInflow {
     for (int k = 0; k < 3; ++k) {
       if (k == axis) {
         out.velocity[k] = sign * z * c.thermal_speed;
-        out.position[k] = sign > 0.0 ? box.lo[k] : box.hi[k];
+        out.position[k] = c.in_plane ? c.plane : (sign > 0.0 ? box.lo[k] : box.hi[k]);
       } else {
         out.velocity[k] = c.bulk[k] + sigma_t * rng.normal();
-        out.position[k] = box.lo[k] + (box.hi[k] - box.lo[k]) * rng.uniform();
+        if (c.axisymmetric && k == 2) {
+          out.position[k] = 0.5 * (c.plo[k] + c.phi[k]);  // the plane of the half-plane flow
+        } else if (c.axisymmetric && k == 1) {
+          // uniform over the annulus [plo.y, phi.y]: r^2 uniform
+          const double r2 = c.plo[k] * c.plo[k] + (c.phi[k] * c.phi[k] - c.plo[k] * c.plo[k]) * rng.uniform();
+          out.position[k] = Kokkos::sqrt(r2);
+        } else {
+          out.position[k] = c.in_plane ? c.plo[k] + (c.phi[k] - c.plo[k]) * rng.uniform()
+                                       : box.lo[k] + (box.hi[k] - box.lo[k]) * rng.uniform();
+        }
       }
     }
     out.e_rot = sample_rotational_energy(c.rot_dof, c.temperature, rng);

@@ -911,6 +911,17 @@ Performance und Plattformen:
 - [ ] **M6.12** Performancevergleich gegen SPARTA-CPU (MPI, alle Kerne) und SPARTA-Kokkos (HIP, ggf. CUDA) auf identischer Hardware: Zeit bis zur gleichen statistischen Genauigkeit (SE²·t).
 - [ ] **M6.13** CUDA: Build, alle Tests, Beispiele und Benchmarks auf NVIDIA-Hardware.
 
+## M7 – Wasserstoff-Strahlpumpe (axialsymmetrisch, innere Strömung)
+
+Ziel: Diffusionspumpen-artige Anordnung (Überschalldüse H2, Hintergrundgas H2, 1 Pa) rechnen; Kenngröße ist die Pumpeneffizienz η = Ṅ_bg(Auslass) / Ṅ_bg(Einlass, ein). Maße: nur die Skizze der Anfragerin liegt vor (Bemaßung inkonsistent, 0,012 vs. 0,014 m, Düsenaustritt bei x = 14 mm oder 7 mm unklar) – Geometrie parametrisch halten. Gas: Düse p = 5,8 kPa, T = 300 K, u = 1318,5 m/s (Ma ≈ 1), Hintergrund n = 2,414·10²⁰ m⁻³, T = 300 K, u = 0; Wände diffus 300 K.
+
+- [x] **M7.1** Spezies H2 und H2_jet (gleiche VHS-Daten, Rotation, keine Vibration; Z_rot = 5 angenommen), `docs/species.md`, Test in `test_internal`.
+- [x] **M7.2** Ränder und Flüsse: Seitentyp `outflow` (absorbierend, kein Inflow); `patches` pro Boxseite (inflow/outflow/wall); Emitter im Inneren (Düse); Fluss-Tally pro Patch, Spezies, Richtung mit Blockfehlern; Test planar gegen freimolekulare Öffnung. → `test_dsmc_patches` (Effusion n c̄ A/4, Bilanz ein = aus, Emitter, Zusammensetzung, Konfigurationsfehler), `docs/dsmc.md` §11.2
+- [x] **M7.3** Achsensymmetrie (`dsmc.dimension: axisymmetric`): 2D-Gitter (x, r), Rückdrehung nach der Bewegung, Zellvolumen π(r₂² − r₁²)Δx, r-gewichtete Gasfraktion; Tests: homogenes Gas bleibt homogen, Ringquelle (Rate, Bilanz). → `test_dsmc_axi`, `docs/dsmc.md` §11.3 (Randbehandlung erster Ordnung in w Δt / r dokumentiert)
+- [x] **M7.4** Variable Teilchengewichte W(c) (Zellfeld, Radialgewicht W ∝ r): Klonen/Löschen beim Zellwechsel, NTC, Tallies und Injektion mit W(c); Tests: Massenerhaltung, kein Bias im Dichtegradient. → `test_dsmc_weights`, `docs/dsmc.md` §11.4 (Zellgewichte, Klonen/Löschen, ausgedünnte Injektion; eine MPI-Rang, geschlossene Box)
+- [x] **M7.5** Gestrecktes (geometrisch gradiertes) Tensorgitter pro Achse (`dsmc.cell_size_profile`); Tests `test_dsmc_graded`: Knoten/Zellvolumina, Stoßfrequenz pro Molekül unabhängig von der Zellgröße (graded = uniform), r²-Gleichverteilung auf in r gradiertem axisymmetrischem Gitter.
+- [~] **M7.6** Erledigt: Geometrie-/Konfigurationsgenerator `scripts/pump_geometry.py` (Ausgabe `examples/pump/pump_axi.{stl,yaml}`), Auswertung `scripts/pump_analysis.py` (η, Ashkenas–Sherman-Freistrahl), Zellfelder pro Spezies (T_trans, u; Test in `test_dsmc_graded`), `docs/pump.md`; Grobgitter-Lauf (`--coarse 20`) prüft den Aufbau. **Offen:** Volllauf auf dem Server, Vergleich mit SPARTA (freier Strahl, volle Pumpe: Felder und η), Konvergenz in Δx, Δt und Teilchenzahl.
+
 **Gate M6 – Release v1.0**
 
 - [ ] Mehrere GPUs liefern dieselben Ergebnisse wie eine GPU (Zähler exakt, Größen bis auf Rundung).

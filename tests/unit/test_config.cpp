@@ -393,7 +393,7 @@ TEST_CASE("Rejected: invalid enumerations and unsupported features", "[config][n
       {"model: maxwell", "model: specular", "surface.model: invalid value 'specular' (allowed: maxwell, cll)"},
       {"file: body.stl", "file: body.stl\n  units: km", "geometry.units: invalid value 'km'"},
       {"file: body.stl", "file: body.stl\n  units: in", "geometry.units: 'in' is not supported yet"},
-      {"    O: 1.0", "    Xe: 1.0", "gas.species.Xe: unknown species (supported: O, N, He, Ar, N2, O2)"},
+      {"    O: 1.0", "    Xe: 1.0", "gas.species.Xe: unknown species (supported: O, N, He, Ar, N2, O2, H2,"},
   }));
   INFO(needle);
   expect_invalid(mutate(from, to), needle);

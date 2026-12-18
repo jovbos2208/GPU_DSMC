@@ -51,6 +51,10 @@ vleo_add_unit_test(test_grid      SOURCES unit/test_grid.cpp LIBS vleo_dsmc LABE
 vleo_add_unit_test(test_dsmc      SOURCES unit/test_dsmc.cpp LIBS vleo_dsmc LABELS "dsmc;physics;gate")
 target_compile_definitions(test_dsmc PRIVATE VLEO_TEST_SCALE=$<IF:$<CONFIG:Debug>,4,1>)
 set_tests_properties(test_dsmc PROPERTIES TIMEOUT ${_t900})
+vleo_add_unit_test(test_dsmc_patches SOURCES unit/test_dsmc_patches.cpp LIBS vleo_dsmc LABELS "dsmc;physics;faces")
+vleo_add_unit_test(test_dsmc_axi SOURCES unit/test_dsmc_axi.cpp LIBS vleo_dsmc LABELS "dsmc;physics;faces")
+vleo_add_unit_test(test_dsmc_weights SOURCES unit/test_dsmc_weights.cpp LIBS vleo_dsmc LABELS "dsmc;physics;faces")
+vleo_add_unit_test(test_dsmc_graded SOURCES unit/test_dsmc_graded.cpp LIBS vleo_dsmc LABELS "dsmc;physics;faces")
 vleo_add_unit_test(test_dsmc_walls SOURCES unit/test_dsmc_walls.cpp LIBS vleo_dsmc LABELS "dsmc;physics;faces")
 target_compile_definitions(test_dsmc_walls PRIVATE VLEO_TEST_SCALE=$<IF:$<CONFIG:Debug>,4,1>)
 # fast face tests in test_dsmc_walls; the transport coefficients (Couette / Fourier

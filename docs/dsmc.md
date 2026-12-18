@@ -438,6 +438,119 @@ shock at Ma 1.4 against Rankine–Hugoniot and Navier–Stokes
 ([verification.md](verification.md), `test_dsmc_walls`, `test_dsmc_transport`,
 `test_dsmc_shock`, `test_dsmc_shock_ma14`).
 
+### 11.2 Outflow, patches, emitters and boundary fluxes (M7.2)
+
+For internal flows such as the pump case (`IMPLEMENTATION_PLAN.md`, M7):
+
+```yaml
+dsmc:
+  boundary: specular
+  faces:
+    x_max: outflow               # vacuum: leaving particles are removed, nothing enters
+  patches:                       # parts of faces, up to 8 (first match wins, else the face type)
+    inlet:
+      face: x_min
+      type: inflow               # specular | wall | inflow | outflow
+      range: {y: [0.002, 0.012], z: [-0.01, 0.01]}   # tangential coordinates, open = to the face edge
+      temperature_K: 300
+      number_density_m3: 2.414e20
+      velocity_mps: [0, 0, 0]
+      species: {H2: 1.0}         # composition (default: mole fractions of gas.species)
+  emitters:                      # injection planes inside the box, up to 8
+    nozzle:
+      axis: x
+      direction: '+'             # emission along +x
+      position_m: 0.014
+      range: {y: [0.0, 0.00025]}
+      temperature_K: 300
+      number_density_m3: 1.4e24
+      velocity_mps: [1318.5, 0, 0]
+      species: {H2_jet: 1.0}
+```
+
+- `outflow`: like `inflow` without injection. A leaving particle is removed at its exit point; the face or patch is
+  tallied.
+- A **patch** is a rectangle on a face (ranges of the two tangential coordinates, clipped to the box). A particle that
+  reaches the face inside a patch follows the patch type, elsewhere the type of the face. Wall patches are diffuse
+  (Maxwell, 100 %) but their force is not tallied (wall tallies exist for whole faces).
+- An **emitter** injects the flux of a drifting Maxwellian through a rectangle perpendicular to `axis` at `position_m`
+  (same sampler as the inflow faces). The plane is transparent: a particle that crosses it from the other side passes.
+  It must not lie inside a body; for a nozzle give the hole of the exit.
+- `species:` selects which species of `gas.species` enter through an inflow face, patch or emitter; species with
+  share 0 are skipped (jet and background tag in the pump case).
+- **Boundary fluxes:** for every inflow/outflow face, patch and emitter the sampling phase tallies, per species, the
+  molecules injected and the molecules removed per second with block standard errors
+  (`results.json` → `diagnostics.boundary_fluxes`, regions without events are not listed). The pump efficiency is
+  out(outlet) / in(inlet) of the background species.
+- The initial fill (`fill_freestream`) puts the `gas` state into the whole box; without the call the box starts empty.
+
+Verification (`test_dsmc_patches`): injected rate of an inflow patch = n c̄ A / 4; injected = leaving through the inlet
+patch + outflow face (free-molecular, 1 %); emitter rate = drifting-Maxwellian flux × area; species shares and
+configuration errors.
+
+### 11.3 Axisymmetric flow (`dsmc.dimension: axisymmetric`, M7.3)
+
+The plane z = 0 of the box is the half-plane (x, r = y) of an axisymmetric flow (SPARTA's scheme). Requirements:
+`dsmc.boundary: specular`, a box with `y_min = 0` (the axis, face `y_min` specular), a thin z range (any, z = const is
+used), `cell_size_pilot: false`, one MPI rank. Bodies and walls are the 2D profile of the geometry extruded in z across
+the whole box (`domain.clip_geometry: true` if it crosses the z faces); it is the body of revolution.
+
+- **Particles** carry three velocity components and live in the plane z = 0. A step moves them in the (x, y) plane
+  (surfaces and faces are hit by the in-plane path) and then rotates the particle about the axis back into the plane:
+  r' = sqrt(y² + (w Δt)²), (v_r, w) turned by the angle atan(w Δt / y); the speed is unchanged. For a free flight this
+  is exact.
+- **Cells** are rings, V = π (r₂² − r₁²) Δx (`DeviceGrid::volume`); the gas fraction of cut cells is sampled in the
+  (x, r) plane with equal-area strata in r. The collision volume, the initial fill (r² uniform) and the cell-state
+  densities use these volumes.
+- **Inflow:** patches and emitters inject through rings (normal x: area π (r₂² − r₁²), positions with r² uniform) or
+  cylinders (normal y at radius r: area 2π r Δx); none perpendicular to z. Boundary fluxes are in molecules per second
+  of the full ring.
+- **Particle weight:** one weight W for the whole domain (`n · V̄_cell / particles_per_cell_target`). The cells near
+  the axis hold few particles and the cells far from it many; radial and density-dependent weights follow in M7.4.
+- **First-order terms:** surfaces and the outer radius are hit in the plane, the rotation (angle φ = w Δt / r) is
+  applied afterwards, so the reflection normal is off by φ: the error is first order in φ. At an outer specular wall
+  with φ ≈ 1.7 % the outermost r² bin is 19 % too full, at φ ≈ 0.4 % 4.5 %, at φ ≈ 0.2 % ~1 % (`test_dsmc_axi`); keep
+  w Δt ≪ r at every wall. A particle that the rotation moves into a body is counted in `lost_inside_body`.
+
+Verification (`test_dsmc_axi`): ring volumes and the gas volume of a ring-shaped body (1e-9), a free-molecular gas stays
+uniform in r² (3 %), conserves particles and kinetic energy (1e-9), the ring emitter injects flux × π (r₂² − r₁²) and
+injected = leaving, configuration errors.
+
+### 11.4 Variable particle weights (`dsmc.weights`, M7.4)
+
+For flows whose density varies over orders of magnitude (pump: jet 1.4·10²⁴ m⁻³, background 2.4·10²⁰ m⁻³) and for the
+radial weighting of axisymmetric flows. Single MPI rank, `dsmc.boundary: specular`.
+
+```yaml
+dsmc:
+  particles_per_cell_target: 20    # at the reference weight / radius
+  weights:
+    radial: true                   # axisymmetric only: W proportional to the radius
+    reference_radius_m: 0.002      # W = reference weight at this radius (default: y_max of the box)
+    reference_weight: 1.0e7        # optional; default from particles_per_cell_target
+    regions:                       # factors multiply; a cell belongs to a region if its centre is inside
+      nozzle: {x: [0.0135, 0.0160], y: [0, 0.0005], factor: 1.0e-3}
+```
+
+- **Field:** W(cell) = reference weight × (r_cell / reference radius, if radial) × Π factors of the regions that contain
+  the cell centre. The collision kernel reads W per cell (identical for uniform weights, bit for bit).
+- **Cell changes:** after the move a particle of weight w in a cell of weight W becomes k = ⌊w/W + U⌋ particles of
+  weight W (k = 0: deleted, k ≥ 2: cloned; U from the stream (particle id, step)). Molecules are conserved on average;
+  `counters.weight_clones` / `weight_deleted` count the changes. Keep the weight ratio of neighbouring cells moderate
+  (about ≤ 3) — a large step clones many particles into one cell and correlates them.
+- **Injection:** the candidates of a channel represent the smallest weight W_min of the cells it touches and survive
+  with probability W_min / W(cell) (thinning), so a patch or emitter may span cells of different weights. Fill: per
+  cell n V / W(cell) particles.
+- **Tallies** (forces, heat, wall faces, boundary fluxes, surface fields) carry the weight of each particle; for uniform
+  weights the unit-weight sums times W as before. The cell-state densities use W(cell).
+- Not supported: free-stream (open) boundary, several MPI ranks, `set_particles` (tests).
+
+Verification (`test_dsmc_weights`): radial weights keep the physical density uniform and the particles uniform in r,
+molecules conserved (3 %); regions of weight 0.1: equal physical density, particle numbers in the ratio 10:1;
+thinned injection through a patch over two weights: rate = n c̄ A / 4 and injected = leaving; collision frequency per
+molecule independent of the weight (5 %).
+
+
 ## 8. Recorded study results
 
 Generated with `scripts/dsmc_studies.py build/cpu-release/vleo_solver <dir>`
@@ -518,3 +631,24 @@ dense, slow re-emitted gas near the body):
 
 **Follow-up (M5, done):** the automatic cell size now depends on the local
 mean free path measured by pilot runs (§3.1).
+
+### 11.5 Graded grid (`dsmc.cell_size_profile`, M7.5)
+
+For jets with a density ratio of thousands, a uniform grid at the finest mean free path is out of reach. The collision grid
+stays a tensor grid, but every axis may have its own cell size profile: breakpoints `[position, size]`, geometric
+interpolation of the size between them (constant outside the first and last). The nodes are generated by marching along the
+axis (`x_{i+1} = x_i + h(x_i + h/2)`), the last cell is stretched or merged so that the nodes end exactly on the box face.
+Cell lookup is a binary search over the node array; volumes (3D box or axisymmetric ring) come from the nodes.
+
+Consequences:
+- NTC, sampling, cut-cell volumes and the cell-state output work per cell on the actual cell box; `cell_size_over_lambda`
+  reports the largest edge of each cell. VTKHDF cell-state files carry the node coordinates.
+- Cell size and time step: the time step still follows the *smallest* cell (`dx_min`), the cell-size criterion
+  (`cell_size_over_lambda`) is evaluated per cell.
+- With radial weights (§11.4) a graded grid needs an explicit `reference_weight`.
+- Aspect ratios far from 1 degrade NTC (collision partners are chosen within a cell): keep neighbouring cells within a factor
+  of ~1.3 in size and the aspect ratio below ~3 where the flow gradient is large.
+
+Tested (`test_dsmc_graded`): node geometry and `cell_of`/`cell_box` consistency, cell volumes sum to the box (3D and
+axisymmetric), the collision frequency per molecule on a graded grid equals the uniform-grid value within 5 %, and an
+axisymmetric gas on a grid graded in r stays uniform in r².

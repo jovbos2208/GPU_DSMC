@@ -42,6 +42,7 @@ build/cpu-debug/vleo_solver --config configs/simulations/tpmc_cll.yaml \
 | [docs/geometry.md](docs/geometry.md) | STL import, mesh checks, epsilon strategy, BVH, inflow, transport |
 | [docs/tpmc.md](docs/tpmc.md) | Maxwell/CLL kernels, event weight, tallies, statistics, output, physics verification |
 | [docs/dsmc.md](docs/dsmc.md) | DSMC time loop, grid and cut cells, NTC/VHS, block averaging, diagnostics, convergence studies, mixtures and internal energy |
+| [docs/pump.md](docs/pump.md) | hydrogen jet pump (M7): setup, assumptions, verification and comparison plan |
 | [docs/species.md](docs/species.md) | species data with sources |
 | [docs/capabilities.md](docs/capabilities.md) | capability matrix: supported combinations and their validation |
 | [docs/dependencies.md](docs/dependencies.md) | pinned Kokkos / yaml-cpp / Catch2 versions |

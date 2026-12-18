@@ -1,0 +1,228 @@
+solid nozzle_tube
+ facet normal 0 0 1
+  outer loop
+   vertex -0.001 0.00075 0.0013
+   vertex -0.001 -0.001 0.0013
+   vertex 0.014 -0.001 0.0013
+  endloop
+ endfacet
+ facet normal 0 0 -1
+  outer loop
+   vertex -0.001 0.00075 -0.0013
+   vertex 0.014 -0.001 -0.0013
+   vertex -0.001 -0.001 -0.0013
+  endloop
+ endfacet
+ facet normal 0 -0 1
+  outer loop
+   vertex 0.014 -0.001 0.0013
+   vertex 0.014 0.00075 0.0013
+   vertex -0.001 0.00075 0.0013
+  endloop
+ endfacet
+ facet normal 0 0 -1
+  outer loop
+   vertex 0.014 -0.001 -0.0013
+   vertex -0.001 0.00075 -0.0013
+   vertex 0.014 0.00075 -0.0013
+  endloop
+ endfacet
+ facet normal 0 -1 0
+  outer loop
+   vertex -0.001 -0.001 -0.0013
+   vertex 0.014 -0.001 -0.0013
+   vertex 0.014 -0.001 0.0013
+  endloop
+ endfacet
+ facet normal 0 -1 0
+  outer loop
+   vertex -0.001 -0.001 -0.0013
+   vertex 0.014 -0.001 0.0013
+   vertex -0.001 -0.001 0.0013
+  endloop
+ endfacet
+ facet normal 1 0 0
+  outer loop
+   vertex 0.014 -0.001 -0.0013
+   vertex 0.014 0.00075 -0.0013
+   vertex 0.014 0.00075 0.0013
+  endloop
+ endfacet
+ facet normal 1 0 0
+  outer loop
+   vertex 0.014 -0.001 -0.0013
+   vertex 0.014 0.00075 0.0013
+   vertex 0.014 -0.001 0.0013
+  endloop
+ endfacet
+ facet normal 0 1 0
+  outer loop
+   vertex 0.014 0.00075 -0.0013
+   vertex -0.001 0.00075 -0.0013
+   vertex -0.001 0.00075 0.0013
+  endloop
+ endfacet
+ facet normal 0 1 -0
+  outer loop
+   vertex 0.014 0.00075 -0.0013
+   vertex -0.001 0.00075 0.0013
+   vertex 0.014 0.00075 0.0013
+  endloop
+ endfacet
+ facet normal -1 0 0
+  outer loop
+   vertex -0.001 0.00075 -0.0013
+   vertex -0.001 -0.001 -0.0013
+   vertex -0.001 -0.001 0.0013
+  endloop
+ endfacet
+ facet normal -1 0 0
+  outer loop
+   vertex -0.001 0.00075 -0.0013
+   vertex -0.001 -0.001 0.0013
+   vertex -0.001 0.00075 0.0013
+  endloop
+ endfacet
+endsolid nozzle_tube
+solid pump_wall
+ facet normal 0 0 1
+  outer loop
+   vertex -0.001 0.013 0.0013
+   vertex -0.001 0.012 0.0013
+   vertex 0.014 0.012 0.0013
+  endloop
+ endfacet
+ facet normal 0 0 -1
+  outer loop
+   vertex -0.001 0.013 -0.0013
+   vertex 0.014 0.012 -0.0013
+   vertex -0.001 0.012 -0.0013
+  endloop
+ endfacet
+ facet normal 0 0 1
+  outer loop
+   vertex 0.014 0.012 0.0013
+   vertex 0.025 0.002 0.0013
+   vertex 0.035 0.002 0.0013
+  endloop
+ endfacet
+ facet normal 0 0 -1
+  outer loop
+   vertex 0.014 0.012 -0.0013
+   vertex 0.035 0.002 -0.0013
+   vertex 0.025 0.002 -0.0013
+  endloop
+ endfacet
+ facet normal -0 0 1
+  outer loop
+   vertex 0.014 0.012 0.0013
+   vertex 0.035 0.002 0.0013
+   vertex 0.035 0.013 0.0013
+  endloop
+ endfacet
+ facet normal 0 0 -1
+  outer loop
+   vertex 0.014 0.012 -0.0013
+   vertex 0.035 0.013 -0.0013
+   vertex 0.035 0.002 -0.0013
+  endloop
+ endfacet
+ facet normal 0 -0 1
+  outer loop
+   vertex 0.014 0.012 0.0013
+   vertex 0.035 0.013 0.0013
+   vertex -0.001 0.013 0.0013
+  endloop
+ endfacet
+ facet normal 0 0 -1
+  outer loop
+   vertex 0.014 0.012 -0.0013
+   vertex -0.001 0.013 -0.0013
+   vertex 0.035 0.013 -0.0013
+  endloop
+ endfacet
+ facet normal 0 -1 0
+  outer loop
+   vertex -0.001 0.012 -0.0013
+   vertex 0.014 0.012 -0.0013
+   vertex 0.014 0.012 0.0013
+  endloop
+ endfacet
+ facet normal 0 -1 0
+  outer loop
+   vertex -0.001 0.012 -0.0013
+   vertex 0.014 0.012 0.0013
+   vertex -0.001 0.012 0.0013
+  endloop
+ endfacet
+ facet normal -0.672672794 -0.739940073 0
+  outer loop
+   vertex 0.014 0.012 -0.0013
+   vertex 0.025 0.002 -0.0013
+   vertex 0.025 0.002 0.0013
+  endloop
+ endfacet
+ facet normal -0.672672794 -0.739940073 0
+  outer loop
+   vertex 0.014 0.012 -0.0013
+   vertex 0.025 0.002 0.0013
+   vertex 0.014 0.012 0.0013
+  endloop
+ endfacet
+ facet normal 0 -1 0
+  outer loop
+   vertex 0.025 0.002 -0.0013
+   vertex 0.035 0.002 -0.0013
+   vertex 0.035 0.002 0.0013
+  endloop
+ endfacet
+ facet normal 0 -1 0
+  outer loop
+   vertex 0.025 0.002 -0.0013
+   vertex 0.035 0.002 0.0013
+   vertex 0.025 0.002 0.0013
+  endloop
+ endfacet
+ facet normal 1 0 0
+  outer loop
+   vertex 0.035 0.002 -0.0013
+   vertex 0.035 0.013 -0.0013
+   vertex 0.035 0.013 0.0013
+  endloop
+ endfacet
+ facet normal 1 0 0
+  outer loop
+   vertex 0.035 0.002 -0.0013
+   vertex 0.035 0.013 0.0013
+   vertex 0.035 0.002 0.0013
+  endloop
+ endfacet
+ facet normal 0 1 0
+  outer loop
+   vertex 0.035 0.013 -0.0013
+   vertex -0.001 0.013 -0.0013
+   vertex -0.001 0.013 0.0013
+  endloop
+ endfacet
+ facet normal 0 1 -0
+  outer loop
+   vertex 0.035 0.013 -0.0013
+   vertex -0.001 0.013 0.0013
+   vertex 0.035 0.013 0.0013
+  endloop
+ endfacet
+ facet normal -1 0 0
+  outer loop
+   vertex -0.001 0.013 -0.0013
+   vertex -0.001 0.012 -0.0013
+   vertex -0.001 0.012 0.0013
+  endloop
+ endfacet
+ facet normal -1 0 0
+  outer loop
+   vertex -0.001 0.013 -0.0013
+   vertex -0.001 0.012 0.0013
+   vertex -0.001 0.013 0.0013
+  endloop
+ endfacet
+endsolid pump_wall

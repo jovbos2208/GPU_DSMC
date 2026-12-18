@@ -32,12 +32,14 @@ std::string_view to_string(CollisionKernelMode v) {
     default: return "automatic";
   }
 }
+std::string_view to_string(DsmcDimension v) { return v == DsmcDimension::Axisymmetric ? "axisymmetric" : "3d"; }
 std::string_view to_string(DomainBoundary v) { return v == DomainBoundary::Specular ? "specular" : "open"; }
 std::string_view to_string(FaceType v) {
   switch (v) {
     case FaceType::Periodic: return "periodic";
     case FaceType::Wall: return "wall";
     case FaceType::Inflow: return "inflow";
+    case FaceType::Outflow: return "outflow";
     default: return "specular";
   }
 }

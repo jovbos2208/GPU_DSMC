@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "vleo/core/BuildInfo.hpp"
+#include "vleo/dsmc/CollisionGrid.hpp"
 #include "vleo/core/PhysicalConstants.hpp"
 
 namespace vleo {
@@ -227,14 +228,15 @@ void RunLog::dsmc_parameters(const SimulationConfig& cfg, const InflowModel& inf
   }
   kv("particles per cell (target)", std::to_string(d.particles_per_cell_target));
   kv("MACROPARTICLE FACTOR W (F_N)", num(s.particle_weight, 8) + " real molecules per simulator particle");
-  const Vec3 e = inflow.domain.box.extent();
-  // as make_device_grid: the cells divide the box exactly
-  std::uint64_t cells = 1;
-  for (int k = 0; k < 3; ++k)
-    cells *= static_cast<std::uint64_t>(std::max(1.0, std::ceil(e[k] / s.cell_size_m * (1.0 - 1e-12))));
-  kv("cells", count(cells));
+  const auto gd = grid_dimensions(inflow.domain, s.cell_size_m, s.grid.max_cells, s.axisymmetric, s.grid.profile);
+  bool graded = false;
+  for (const auto& pr : s.grid.profile) graded = graded || !pr.empty();
+  kv("cells", count(static_cast<std::uint64_t>(gd[0] * gd[1] * gd[2])) + (graded ? " (graded)" : "") +
+                  (s.axisymmetric ? " (axisymmetric)" : ""));
+  const Vec3 ebox = inflow.domain.box.extent();
+  const double domain_volume = s.axisymmetric ? constants::pi * ebox.y * ebox.y * ebox.x : ebox.x * ebox.y * ebox.z;
   kv("simulator particles (free stream)",
-     "~" + count(static_cast<std::uint64_t>(std::llround(cfg.gas.number_density_m3 * e.x * e.y * e.z /
+     "~" + count(static_cast<std::uint64_t>(std::llround(cfg.gas.number_density_m3 * domain_volume /
                                                          s.particle_weight))) +
          " (domain volume x n_inf / W)");
   kv("injected per step", "~" + num(inflow.total_rate_per_s * s.timestep_s / s.particle_weight, 6));

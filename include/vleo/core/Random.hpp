@@ -74,6 +74,8 @@ enum class RngStream : std::uint16_t {
   GasCollision = 3,
   CollisionPairSelection = 4,
   InjectionCount = 5,  // DSMC: number of entering particles per (step, channel)
+  WeightAdjust = 6,    // DSMC: clone / delete when a particle enters a cell of another weight (M7.4)
+  FillCount = 7,       // DSMC: particles of a cell in the weighted initial fill (M7.4)
   Test = 0xFFFF,
 };
 

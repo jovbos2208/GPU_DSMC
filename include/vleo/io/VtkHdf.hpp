@@ -42,6 +42,8 @@ struct VtkHexGrid {
   Vec3 origin;
   Vec3 spacing;
   int nx = 1, ny = 1, nz = 1;
+  // graded grid: n + 1 boundaries per axis (empty: origin + i * spacing)
+  std::vector<double> nodes_x, nodes_y, nodes_z;
   std::vector<std::int64_t> cells;  // written cells, index c = ix + nx (iy + ny iz), ascending
   std::vector<VtkCellField> cell_fields;
   std::vector<std::pair<std::string, double>> field_data;  // e.g. {"TimeValue", t}

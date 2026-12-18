@@ -69,13 +69,38 @@ enum class DsmcBoundary {
 // inflow face injects its own drifting Maxwellian (n, T, u) and removes the
 // particles that leave through it; fill_depth_m > 0 fills the slab next to
 // it with that state at the start (fill_freestream).
-enum class DsmcFace { Default, Specular, Periodic, Wall, Inflow };
+enum class DsmcFace { Default, Specular, Periodic, Wall, Inflow, Outflow };
 struct DsmcFaceBoundary {
   DsmcFace type = DsmcFace::Default;
   double temperature_K = 0.0;
   Vec3 velocity_mps;
   double number_density_m3 = 0.0;  // inflow
   double fill_depth_m = 0.0;       // inflow
+  std::vector<double> shares;      // inflow: share per species of gas.species (empty: the gas mixture)
+};
+
+// Part of a box face with its own type (dsmc.patches, M7.2) and injection
+// plane inside the box (dsmc.emitters). Tangential ranges are clipped to the
+// box; shares as in DsmcFaceBoundary.
+struct DsmcPatch {
+  std::string name;
+  int face = 0;
+  DsmcFace type = DsmcFace::Outflow;
+  Vec3 lo, hi;
+  double temperature_K = 0.0;
+  Vec3 velocity_mps;
+  double number_density_m3 = 0.0;
+  std::vector<double> shares;
+};
+struct DsmcEmitter {
+  std::string name;
+  int axis = 0, direction = 1;
+  double position_m = 0.0;
+  Vec3 lo, hi;
+  double temperature_K = 0.0;
+  Vec3 velocity_mps;
+  double number_density_m3 = 0.0;
+  std::vector<double> shares;
 };
 
 // Resolved numerical parameters of a DSMC run.
@@ -84,6 +109,14 @@ struct DsmcFaceBoundary {
 // per cell with conflict-free waves of candidates, Hybrid = PerCell for cells
 // with at most 256 candidates and Waves for the heavier ones (default on GPUs).
 enum class CollisionKernel { Automatic, PerCell, Waves, Hybrid };
+
+// Weight field of a run (dsmc.weights, M7.4): W(cell) = particle_weight * radial factor * region factors.
+struct DsmcWeighting {
+  bool radial = false;
+  double reference_radius_m = 0.0;
+  std::vector<WeightRegion> regions;
+  bool variable() const { return radial || !regions.empty(); }
+};
 
 struct DsmcSettings {
   double timestep_s = 0.0;
@@ -96,11 +129,15 @@ struct DsmcSettings {
   std::uint32_t max_interactions_per_step = 1000;
   DsmcBoundary boundary = DsmcBoundary::Open;
   std::array<DsmcFaceBoundary, 6> faces{};  // x_min, x_max, y_min, y_max, z_min, z_max
+  std::vector<DsmcPatch> patches;           // M7.2
+  std::vector<DsmcEmitter> emitters;        // M7.2
   bool has_walls() const {
     for (const auto& f : faces)
       if (f.type == DsmcFace::Wall) return true;
     return false;
   }
+  bool axisymmetric = false;           // M7.3: rings of revolution, motion in the (x, r) plane
+  DsmcWeighting weights;               // M7.4: variable particle weights (particle_weight = reference weight)
   bool initial_fill = true;            // start from free-stream gas (else empty domain)
   bool profile = false;                // phase timings (also VLEO_PROFILE=1)
   bool load_balance = true;            // several ranks: re-split the planes at the end of the warm-up (M6.5)
@@ -163,6 +200,8 @@ struct DsmcCounters {
   std::uint64_t collision_candidates = 0;
   std::uint64_t collisions = 0;
   std::uint64_t sigma_g_max_updates = 0;
+  std::uint64_t weight_clones = 0;     // particles created / deleted by the weight adjustment (variable weights)
+  std::uint64_t weight_deleted = 0;
 };
 
 // Per-species diagnostics of the sampling phase (M4.3).
@@ -221,6 +260,18 @@ struct DsmcWallResult {
   Estimate heat_rate_W;
 };
 
+// Molecule flux through a boundary region (face with inflow/outflow, patch, emitter) over the sampling phase
+// (M7.2), per species: molecules entering (injected) and leaving the domain per second, block standard errors.
+// Pump efficiency = out(outlet) / in(inlet) of the background species.
+struct DsmcFluxResult {
+  std::string region;    // face name, patch name or emitter name
+  std::string kind;      // "face", "patch" or "emitter"
+  std::string species;
+  double mass_kg = 0.0;  // molecular mass (mass flow = rate * mass)
+  Estimate in_per_s;     // injected through the region
+  Estimate out_per_s;    // particles removed at the region
+};
+
 struct DsmcResult {
   TpmcEstimates estimates;                 // same quantities as TPMC, SE from block averaging
   std::array<SeriesStatistics, kHistoryQuantities> series;  // per quantity (rates, unscaled)
@@ -238,6 +289,7 @@ struct DsmcResult {
   CellSizePilotReport pilot;               // set by refine_cell_size_with_pilot
   DsmcDecomposition decomposition;
   std::vector<DsmcWallResult> walls;       // wall faces only, in face order
+  std::vector<DsmcFluxResult> fluxes;      // boundary fluxes (regions with inflow/outflow, M7.2)
 };
 
 struct DsmcProgress {
@@ -281,6 +333,8 @@ struct DsmcCellState {
   std::vector<double> cell_size_over_lambda;   // largest cell edge / local mean free path
   std::vector<double> collision_frequency_per_s;  // accepted collisions per molecule and second
   std::vector<std::vector<double>> species_number_density_m3;  // [species][cell]
+  std::vector<std::vector<Vec3>> species_velocity_mps;         // [species][cell], mixtures only
+  std::vector<std::vector<double>> species_temperature_K;      // translational, per species, mixtures only
 };
 using DsmcStateCallback = std::function<void(const DsmcCellState&)>;
 
@@ -329,6 +383,8 @@ class DsmcSimulation {
   // Per-cell (offset, count) and particle list of the last binning (tests).
   void binning(std::vector<int>& offsets, std::vector<int>& list) const;
   std::vector<std::uint32_t> species() const;
+  std::vector<double> particle_weights() const;  // molecules per particle (variable weights: of its cell)
+  std::vector<double> cell_weights() const;      // W per cell
   std::vector<double> rotational_energies() const;
   std::vector<double> vibrational_energies() const;
   // Accepted collisions per species pair (p <= q), whole run.

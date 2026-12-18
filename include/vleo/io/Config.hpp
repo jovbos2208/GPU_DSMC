@@ -28,11 +28,15 @@ enum class ParameterMode { Automatic, Fixed };
 // DSMC domain boundary: open (free-stream inflow, outflow) or a closed box with
 // specular walls and no inflow (reservoir / homogeneous gas).
 enum class DomainBoundary { Open, Specular };
+// DSMC geometry: full 3D, or axisymmetric (M7.3): the plane z = 0 of the box is the half-plane (x, r = y) of the
+// flow, particles carry three velocity components and are rotated back into the plane after each move.
+enum class DsmcDimension { ThreeD, Axisymmetric };
 // Per-face override of a closed box (dsmc.faces, docs/dsmc.md section 11.1):
 // specular, periodic (pairs only), a diffuse wall with its own temperature
 // and tangential velocity (Couette / Fourier verification cases) or an inflow
-// face with its own drifting Maxwellian (normal shock).
-enum class FaceType { Specular, Periodic, Wall, Inflow };
+// face with its own drifting Maxwellian (normal shock) or an outflow face
+// (vacuum: particles leave, nothing enters; pump outlet, M7.2).
+enum class FaceType { Specular, Periodic, Wall, Inflow, Outflow };
 // Face order: x_min, x_max, y_min, y_max, z_min, z_max (index 2 axis + side).
 inline constexpr std::array<std::string_view, 6> kFaceNames{"x_min", "x_max", "y_min", "y_max", "z_min", "z_max"};
 // DSMC collision kernel (docs/dsmc.md section 4): automatic = per_cell on host
@@ -46,6 +50,7 @@ std::string_view to_string(OutputFormat v);
 std::string_view to_string(CollisionModel v);
 std::string_view to_string(ParameterMode v);
 std::string_view to_string(DomainBoundary v);
+std::string_view to_string(DsmcDimension v);
 std::string_view to_string(FaceType v);
 std::string_view to_string(CollisionKernelMode v);
 std::string_view to_string(GSIModel v);
@@ -144,12 +149,66 @@ struct TPMCSection {
   std::optional<ConvergenceCriterion> convergence;
 };
 
+// Composition of an inflow: (species name, mole fraction) pairs; empty = the mixture of gas.species.
+using SpeciesShares = std::vector<std::pair<std::string, double>>;
+
 struct DomainFace {
   FaceType type = FaceType::Specular;
   double temperature_K = 0.0;      // wall and inflow
   Vec3 velocity_mps;               // wall: tangential wall velocity; inflow: drift velocity (body frame)
   double number_density_m3 = 0.0;  // inflow only
   double fill_depth_m = 0.0;       // inflow only: initial fill of the slab next to the face with this state
+  SpeciesShares species;           // inflow only: composition
+};
+
+// Part of a box face with its own boundary type (dsmc.patches, M7.2): a
+// rectangle on the face given by ranges of the two tangential coordinates
+// (open range = to the face edge). type: specular, wall, inflow, outflow.
+struct DomainPatch {
+  std::string name;
+  int face = 0;                    // 0 ... 5 (x_min ... z_max)
+  FaceType type = FaceType::Outflow;
+  Vec3 range_lo{-1e300, -1e300, -1e300};  // tangential coordinates (the normal component is unused)
+  Vec3 range_hi{1e300, 1e300, 1e300};
+  double temperature_K = 0.0;      // wall, inflow
+  Vec3 velocity_mps;               // wall: tangential velocity; inflow: drift velocity
+  double number_density_m3 = 0.0;  // inflow
+  SpeciesShares species;           // inflow
+};
+
+// Injection plane inside the domain (dsmc.emitters, M7.2): a rectangle
+// perpendicular to `axis` at `position`; particles are emitted in the
+// direction `direction` (+1 / -1 along the axis) from a drifting Maxwellian.
+// The plane is transparent for particles crossing it from the other side
+// (nozzle exit of the pump case).
+struct DomainEmitter {
+  std::string name;
+  int axis = 0;
+  int direction = 1;
+  double position_m = 0.0;
+  Vec3 range_lo{-1e300, -1e300, -1e300};
+  Vec3 range_hi{1e300, 1e300, 1e300};
+  double temperature_K = 0.0;
+  Vec3 velocity_mps;
+  double number_density_m3 = 0.0;
+  SpeciesShares species;
+};
+
+// Particle weights (dsmc.weights, M7.4): the number of molecules per simulator particle W(cell) varies over the
+// grid. W = reference_weight * (r_cell / reference_radius if radial) * product of the factors of the regions
+// containing the cell centre. Particles that move into a cell of another weight are cloned or deleted.
+struct WeightRegion {
+  std::string name;
+  Vec3 range_lo{-1e300, -1e300, -1e300};
+  Vec3 range_hi{1e300, 1e300, 1e300};
+  double factor = 1.0;
+};
+struct WeightingSection {
+  bool radial = false;                       // W proportional to the radius (axisymmetric only)
+  std::optional<double> reference_radius_m;  // radius at which W = reference weight (default: box y_max)
+  std::optional<double> reference_weight;    // molecules per particle at the reference (default: automatic)
+  std::vector<WeightRegion> regions;
+  bool variable() const { return radial || !regions.empty(); }
 };
 
 struct DSMCSection {
@@ -175,8 +234,14 @@ struct DSMCSection {
   // open (default) or specular: closed reservoir, the gas of the initial fill stays
   // in the box (no inflow, specular walls; docs/dsmc.md section 11)
   DomainBoundary boundary = DomainBoundary::Open;
+  DsmcDimension dimension = DsmcDimension::ThreeD;
+  WeightingSection weights;
+  // Graded cells per axis (M7.5): (position, cell size) breakpoints, geometric interpolation; empty axis: uniform
+  std::array<std::vector<std::array<double, 2>>, 3> cell_size_profile;
   // Faces that differ from the specular box (only with boundary: specular).
   std::array<std::optional<DomainFace>, 6> faces;
+  std::vector<DomainPatch> patches;      // parts of faces with their own type (M7.2)
+  std::vector<DomainEmitter> emitters;   // injection planes (M7.2)
   CollisionKernelMode collision_kernel = CollisionKernelMode::Automatic;
   std::uint32_t collision_team_size = 32;  // threads per cell of the waves kernel (8, 16, 32, 64)
   // Steps between reorders of the particle arrays into cell order (0: never).

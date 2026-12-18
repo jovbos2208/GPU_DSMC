@@ -92,6 +92,10 @@ std::string dsmc_results_json(const DsmcResult& r, const SimulationConfig& cfg, 
   w.field("removed_inside_at_fill", c.removed_inside_at_fill);
   w.field("surface_interactions", c.surface_interactions);
   w.field("particle_balance_ok", c.lost_inside_body + c.invalid == 0);
+  if (r.settings.weights.variable()) {
+    w.field("weight_clones", c.weight_clones);
+    w.field("weight_deleted", c.weight_deleted);
+  }
   w.key("species").begin_array();
   for (const auto& sd : r.species) {
     w.begin_object();
@@ -126,6 +130,28 @@ std::string dsmc_results_json(const DsmcResult& r, const SimulationConfig& cfg, 
       est("force_y_N", wr.force_N[1]);
       est("force_z_N", wr.force_N[2]);
       est("heat_rate_W", wr.heat_rate_W);
+      w.end_object();
+    }
+    w.end_array();
+  }
+  if (!r.fluxes.empty()) {
+    auto est = [&w](const char* key, const Estimate& e) {
+      w.key(key).begin_object();
+      w.field("value", e.value);
+      w.field("std_error", e.std_error);
+      w.field("ci_low", e.ci_low);
+      w.field("ci_high", e.ci_high);
+      w.end_object();
+    };
+    w.key("boundary_fluxes").begin_array();
+    for (const DsmcFluxResult& fr : r.fluxes) {
+      w.begin_object();
+      w.field("region", fr.region);
+      w.field("kind", fr.kind);
+      w.field("species", fr.species);
+      w.field("mass_kg", fr.mass_kg);
+      est("in_molecules_per_s", fr.in_per_s);
+      est("out_molecules_per_s", fr.out_per_s);
       w.end_object();
     }
     w.end_array();

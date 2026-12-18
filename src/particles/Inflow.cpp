@@ -67,16 +67,36 @@ Domain make_domain(const DomainSection& cfg, const Aabb& mesh_box, double min_ma
 namespace {
 
 // Channels of one face for a drifting Maxwellian (n, T, u) with the composition of `gas`.
-void add_face_channels(InflowModel& model, const GasSection& gas, int face, double n, double T, const Vec3& u) {
+struct RectSpec {
+  bool in_plane = false;
+  double plane = 0.0;
+  Vec3 plo, phi;
+  double area = 0.0;
+  int tally = -1;
+  bool axisymmetric = false;
+};
+
+void add_face_channels(InflowModel& model, const GasSection& gas, int face, double n, double T, const Vec3& u,
+                       const std::vector<double>& shares = {}, const RectSpec* rect = nullptr) {
   double fraction_sum = 0.0;
-  for (const auto& sp : gas.species) fraction_sum += sp.mole_fraction;
+  auto fraction = [&](std::size_t i) { return shares.empty() ? gas.species[i].mole_fraction : shares[i]; };
+  for (std::size_t i = 0; i < gas.species.size(); ++i) fraction_sum += fraction(i);
   const int axis = face / 2;
   const double sign = (face % 2 == 0) ? 1.0 : -1.0;
-  const double area = model.domain.area_of_face(face);
+  const double area = rect ? rect->area : model.domain.area_of_face(face);
   for (std::size_t i = 0; i < gas.species.size(); ++i) {
     const auto& sp = gas.species[i];
+    if (!(fraction(i) > 0.0)) continue;  // species not part of this inflow
     InflowChannel ch;
     ch.face = face;
+    if (rect) {
+      ch.in_plane = rect->in_plane;
+      ch.plane = rect->plane;
+      ch.plo = rect->plo;
+      ch.phi = rect->phi;
+      ch.tally = rect->tally;
+      ch.axisymmetric = rect->axisymmetric;
+    }
     ch.species = static_cast<std::uint32_t>(i);
     ch.thermal_speed = std::sqrt(2.0 * constants::k_B * T / sp.mass_kg);
     ch.rot_dof = sp.modes.rot_dof;
@@ -91,7 +111,7 @@ void add_face_channels(InflowModel& model, const GasSection& gas, int face, doub
       const double mass_b = 0.5 * kSqrtPi * ch.s * std::erfc(-ch.s);
       ch.p_a = mass_a / (mass_a + mass_b);
     }
-    const double n_s = n * sp.mole_fraction / fraction_sum;
+    const double n_s = n * fraction(i) / fraction_sum;
     ch.rate_per_s = number_flux(n_s, ch.thermal_speed, ch.s) * area;
     model.total_rate_per_s += ch.rate_per_s;
     model.channels.push_back(ch);
@@ -117,6 +137,36 @@ InflowModel InflowModel::create_face(const Domain& domain, const GasSection& gas
   model.domain = domain;
   model.bulk_velocity = velocity_mps;
   add_face_channels(model, gas, face, number_density_m3, temperature_K, velocity_mps);
+  return model;
+}
+
+InflowModel InflowModel::create_rect(const Domain& domain, const GasSection& gas, int face, double plane,
+                                     const Vec3& plo, const Vec3& phi, double number_density_m3, double temperature_K,
+                                     const Vec3& velocity_mps, const std::vector<double>& shares, int tally,
+                                     bool axisymmetric) {
+  InflowModel model;
+  model.domain = domain;
+  model.bulk_velocity = velocity_mps;
+  const int axis = face / 2;
+  RectSpec r;
+  r.in_plane = true;
+  r.plane = plane;
+  r.plo = plo;
+  r.phi = phi;
+  r.axisymmetric = axisymmetric;
+  r.area = 1.0;
+  if (axisymmetric) {
+    constexpr double kPi = 3.14159265358979323846;
+    if (axis == 2) throw GeometryError("axisymmetric DSMC: no patch or emitter perpendicular to z");
+    // ring perpendicular to x: pi (r2^2 - r1^2); cylinder perpendicular to y at r = plane: 2 pi r dx
+    r.area = axis == 0 ? kPi * (phi.y * phi.y - plo.y * plo.y) : 2.0 * kPi * plane * (phi.x - plo.x);
+  } else {
+    for (int k = 0; k < 3; ++k)
+      if (k != axis) r.area *= (phi[k] - plo[k]);
+  }
+  r.tally = tally;
+  if (!(r.area > 0.0)) throw GeometryError("a patch or emitter has no area");
+  add_face_channels(model, gas, face, number_density_m3, temperature_K, velocity_mps, shares, &r);
   return model;
 }
 

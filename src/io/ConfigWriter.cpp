@@ -13,6 +13,27 @@ namespace {
 // Both writers walk the configuration through this small interface so that
 // the YAML and JSON outputs cannot drift apart.
 template <class Sink>
+void write_shares(Sink& s, const SpeciesShares& sh) {
+  if (sh.empty()) return;
+  s.begin("species");
+  for (const auto& [name, x] : sh) s.dbl(name, x);
+  s.end();
+}
+
+template <class Sink>
+void write_ranges(Sink& s, const Vec3& lo, const Vec3& hi, int normal_axis) {
+  bool any = false;
+  for (int a = 0; a < 3; ++a) any = any || (a != normal_axis && (lo[a] > -1e299 || hi[a] < 1e299));
+  if (!any) return;
+  s.begin("range");
+  for (int a = 0; a < 3; ++a) {
+    if (a == normal_axis || !(lo[a] > -1e299 || hi[a] < 1e299)) continue;
+    s.pair(a == 0 ? "x" : (a == 1 ? "y" : "z"), lo[a], hi[a]);
+  }
+  s.end();
+}
+
+template <class Sink>
 void walk(const SimulationConfig& c, Sink& s) {
   s.begin("simulation");
   s.str("name", c.simulation.name);
@@ -113,6 +134,7 @@ void walk(const SimulationConfig& c, Sink& s) {
   if (c.dsmc.dt_DSMCState_out) s.dbl("dt_DSMCState_out", *c.dsmc.dt_DSMCState_out);
   if (c.dsmc.state_sample_every != 1) s.u64("state_sample_every", c.dsmc.state_sample_every);
   if (c.dsmc.boundary != DomainBoundary::Open) s.str("boundary", to_string(c.dsmc.boundary));
+  if (c.dsmc.dimension != DsmcDimension::ThreeD) s.str("dimension", to_string(c.dsmc.dimension));
   if (std::any_of(c.dsmc.faces.begin(), c.dsmc.faces.end(), [](const auto& f) { return f.has_value(); })) {
     s.begin("faces");
     for (std::size_t f = 0; f < 6; ++f) {
@@ -127,7 +149,69 @@ void walk(const SimulationConfig& c, Sink& s) {
       if (d.type == FaceType::Inflow) {
         s.dbl("number_density_m3", d.number_density_m3);
         s.dbl("fill_depth_m", d.fill_depth_m);
+        write_shares(s, d.species);
       }
+      s.end();
+    }
+    s.end();
+  }
+  if (std::any_of(c.dsmc.cell_size_profile.begin(), c.dsmc.cell_size_profile.end(), [](const auto& p) { return !p.empty(); })) {
+    s.begin("cell_size_profile");
+    for (int a = 0; a < 3; ++a)
+      if (!c.dsmc.cell_size_profile[static_cast<std::size_t>(a)].empty())
+        s.table(a == 0 ? "x" : (a == 1 ? "y" : "z"), c.dsmc.cell_size_profile[static_cast<std::size_t>(a)]);
+    s.end();
+  }
+  if (c.dsmc.weights.variable() || c.dsmc.weights.reference_weight) {
+    const WeightingSection& w = c.dsmc.weights;
+    s.begin("weights");
+    s.boolean("radial", w.radial);
+    if (w.reference_radius_m) s.dbl("reference_radius_m", *w.reference_radius_m);
+    if (w.reference_weight) s.dbl("reference_weight", *w.reference_weight);
+    if (!w.regions.empty()) {
+      s.begin("regions");
+      for (const WeightRegion& r : w.regions) {
+        s.begin(r.name);
+        s.dbl("factor", r.factor);
+        for (int a = 0; a < 3; ++a)
+          if (r.range_lo[a] > -1e299 || r.range_hi[a] < 1e299) s.pair(a == 0 ? "x" : (a == 1 ? "y" : "z"), r.range_lo[a], r.range_hi[a]);
+        s.end();
+      }
+      s.end();
+    }
+    s.end();
+  }
+  if (!c.dsmc.patches.empty()) {
+    s.begin("patches");
+    for (const DomainPatch& d : c.dsmc.patches) {
+      s.begin(d.name);
+      s.str("face", kFaceNames[static_cast<std::size_t>(d.face)]);
+      s.str("type", to_string(d.type));
+      write_ranges(s, d.range_lo, d.range_hi, d.face / 2);
+      if (d.type == FaceType::Wall || d.type == FaceType::Inflow) {
+        s.dbl("temperature_K", d.temperature_K);
+        s.vec("velocity_mps", d.velocity_mps);
+      }
+      if (d.type == FaceType::Inflow) {
+        s.dbl("number_density_m3", d.number_density_m3);
+        write_shares(s, d.species);
+      }
+      s.end();
+    }
+    s.end();
+  }
+  if (!c.dsmc.emitters.empty()) {
+    s.begin("emitters");
+    for (const DomainEmitter& d : c.dsmc.emitters) {
+      s.begin(d.name);
+      s.str("axis", d.axis == 0 ? "x" : (d.axis == 1 ? "y" : "z"));
+      s.str("direction", d.direction > 0 ? "+" : "-");
+      s.dbl("position_m", d.position_m);
+      write_ranges(s, d.range_lo, d.range_hi, d.axis);
+      s.dbl("temperature_K", d.temperature_K);
+      s.vec("velocity_mps", d.velocity_mps);
+      s.dbl("number_density_m3", d.number_density_m3);
+      write_shares(s, d.species);
       s.end();
     }
     s.end();
@@ -160,6 +244,16 @@ struct YamlSink {
   void dbl(std::string_view k, double v) { e << YAML::Key << std::string(k) << YAML::Value << io_detail::format_real(v); }
   void u64(std::string_view k, std::uint64_t v) { e << YAML::Key << std::string(k) << YAML::Value << v; }
   void boolean(std::string_view k, bool v) { e << YAML::Key << std::string(k) << YAML::Value << YAML::TrueFalseBool << YAML::LowerCase << v; }
+  void table(std::string_view k, const std::vector<std::array<double, 2>>& t) {
+    e << YAML::Key << std::string(k) << YAML::Value << YAML::BeginSeq;
+    for (const auto& r : t)
+      e << YAML::Flow << YAML::BeginSeq << io_detail::format_real(r[0]) << io_detail::format_real(r[1]) << YAML::EndSeq;
+    e << YAML::EndSeq;
+  }
+  void pair(std::string_view k, double a, double b) {
+    e << YAML::Key << std::string(k) << YAML::Value << YAML::Flow << YAML::BeginSeq << io_detail::format_real(a)
+      << io_detail::format_real(b) << YAML::EndSeq;
+  }
   void vec(std::string_view k, const Vec3& v) {
     e << YAML::Key << std::string(k) << YAML::Value << YAML::Flow << YAML::BeginSeq;
     for (int i = 0; i < 3; ++i) e << io_detail::format_real(v[i]);
@@ -168,6 +262,22 @@ struct YamlSink {
 };
 
 struct JsonSink {
+  void table(std::string_view k, const std::vector<std::array<double, 2>>& t) {
+    w.key(k).begin_array();
+    for (const auto& r : t) {
+      w.begin_array();
+      w.value(r[0]);
+      w.value(r[1]);
+      w.end_array();
+    }
+    w.end_array();
+  }
+  void pair(std::string_view k, double a, double b) {
+    w.key(k).begin_array();
+    w.value(a);
+    w.value(b);
+    w.end_array();
+  }
   JsonWriter& w;
   void begin(std::string_view k) { w.key(k).begin_object(); }
   void end() { w.end_object(); }

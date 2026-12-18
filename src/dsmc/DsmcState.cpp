@@ -15,6 +15,15 @@ void write_dsmc_cell_state(const std::filesystem::path& path, const DsmcCellStat
   g.nx = st.grid.nx;
   g.ny = st.grid.ny;
   g.nz = st.grid.nz;
+  auto copy_nodes = [](const Kokkos::View<const double*>& v) {
+    auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), v);
+    return std::vector<double>(h.data(), h.data() + h.extent(0));
+  };
+  if (st.grid.graded) {
+    g.nodes_x = copy_nodes(st.grid.nodes_x);
+    g.nodes_y = copy_nodes(st.grid.nodes_y);
+    g.nodes_z = copy_nodes(st.grid.nodes_z);
+  }
   for (std::size_t c = 0; c < st.gas_fraction.size(); ++c)
     if (st.gas_fraction[c] > 0.0) g.cells.push_back(static_cast<std::int64_t>(c));
 
@@ -48,6 +57,16 @@ void write_dsmc_cell_state(const std::filesystem::path& path, const DsmcCellStat
   scalar("gas_fraction", st.gas_fraction);
   for (std::size_t q = 0; q < st.species.size() && st.species.size() > 1; ++q)
     scalar("number_density_" + st.species[q] + "_m3", st.species_number_density_m3[q]);
+  for (std::size_t q = 0; q < st.species_velocity_mps.size(); ++q) {
+    scalar("temperature_trans_" + st.species[q] + "_K", st.species_temperature_K[q]);
+    VtkCellField f{"velocity_" + st.species[q] + "_mps", 3, {}};
+    f.values.reserve(3 * g.cells.size());
+    for (const std::int64_t c : g.cells) {
+      const Vec3& v = st.species_velocity_mps[q][static_cast<std::size_t>(c)];
+      f.values.insert(f.values.end(), {v.x, v.y, v.z});
+    }
+    g.cell_fields.push_back(std::move(f));
+  }
   {
     VtkCellField f{"cell_index", 1, {}};
     for (const std::int64_t c : g.cells) f.values.push_back(static_cast<double>(c));

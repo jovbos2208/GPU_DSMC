@@ -7,6 +7,10 @@ scheme in [docs/development.md](docs/development.md#versioning).
 ## [Unreleased]
 
 ### Added
+- M7 hydrogen jet pump ([docs/pump.md](docs/pump.md)): species `H2` / `H2_jet`; `outflow` faces, boundary `patches`
+  and `emitters` with boundary-flux tallies (`diagnostics.boundary_fluxes`); `dsmc.dimension: axisymmetric`;
+  variable particle weights `dsmc.weights` (radial, regions); graded tensor grid `dsmc.cell_size_profile`;
+  per-species cell fields (velocity, temperature); `scripts/pump_geometry.py`, `scripts/pump_analysis.py`.
 - `dsmc.reorder_interval: n` (default 20; RTX 4070 Ti SUPER 2.4 % faster than 10): particles copied into cell order
   every n steps (contiguous memory for binning, collisions, cell moments, and
   coherent geometry access in the move); cell lists then sorted by particle id;

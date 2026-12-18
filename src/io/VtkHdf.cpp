@@ -122,9 +122,9 @@ void write_vtkhdf_hex_grid(const std::filesystem::path& path, const VtkHexGrid& 
     for (std::int64_t j = 0; j < py; ++j)
       for (std::int64_t i = 0; i < px; ++i) {
         const auto p = static_cast<std::size_t>(3 * (i + px * (j + py * k)));
-        points[p + 0] = g.origin.x + static_cast<double>(i) * g.spacing.x;
-        points[p + 1] = g.origin.y + static_cast<double>(j) * g.spacing.y;
-        points[p + 2] = g.origin.z + static_cast<double>(k) * g.spacing.z;
+        points[p + 0] = g.nodes_x.empty() ? g.origin.x + static_cast<double>(i) * g.spacing.x : g.nodes_x[static_cast<std::size_t>(i)];
+        points[p + 1] = g.nodes_y.empty() ? g.origin.y + static_cast<double>(j) * g.spacing.y : g.nodes_y[static_cast<std::size_t>(j)];
+        points[p + 2] = g.nodes_z.empty() ? g.origin.z + static_cast<double>(k) * g.spacing.z : g.nodes_z[static_cast<std::size_t>(k)];
       }
 
   // Hexahedra in VTK order: bottom face (z = k) counter-clockwise, then top face.

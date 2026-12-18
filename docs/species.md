@@ -19,8 +19,16 @@ Every value has a source:
 | Ar | 39.948 | 4.17e-10 | 0.81 | 273 | 4.11e-10 | 1.40 | [Bird94] | 0 | – | 0 | – | – | – |
 | N2 | 28.014 | 4.17e-10 | 0.74 | 273 | 4.11e-10 | 1.36 | [Bird94] | 2 | 5 | 2 | 3371 | 52600 | [SPARTA] air.species |
 | O2 | 31.998 | 4.07e-10 | 0.77 | 273 | 4.01e-10 | 1.40 | [Bird94] | 2 | 5 | 2 | 2256 | 17900 | [SPARTA] air.species |
+| H2 | 2.01588 | 2.92e-10 | 0.67 | 273 | 2.88e-10 | 1.35 | [Bird94] | 2 | 5 | 0 | – | – | assumed (M7.1) |
+| H2_jet | 2.01588 | 2.92e-10 | 0.67 | 273 | 2.88e-10 | 1.35 | [Bird94] | 2 | 5 | 0 | – | – | assumed (M7.1) |
 
 Notes:
+
+- H2_jet is H2 under a second name (pump case, M7): the two tags collide like
+  one gas (identical data) but are counted separately (jet vs. background
+  molecules). Vibration of H2 (θ_v = 6159 K) is off; Z_rot = 5 is an
+  assumption (real H2 relaxes more slowly, Z_rot ~ 100-300 at 300 K); override
+  per run is not yet possible.
 
 - Atomic O and N are not part of [Bird94] Table A1; their parameters are those
   of SPARTA's `air.vss` (where the VSS exponent is 1, i.e. VHS scattering).

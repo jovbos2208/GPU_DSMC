@@ -418,3 +418,18 @@ TEST_CASE("Thermal equilibrium with internal modes: no net heat flux", "[interna
   CHECK(std::fabs(q.value) < 5 * q.std_error);
   CHECK(q.std_error < 0.02 * r.estimates.heat_rate_positive_W.value);
 }
+
+TEST_CASE("H2 and H2_jet: identical gas data, rotation only (M7.1)", "[internal][species]") {
+  const auto h2 = find_species("H2");
+  const auto jet = find_species("H2_jet");
+  REQUIRE(h2.has_value());
+  REQUIRE(jet.has_value());
+  CHECK(h2->supported);
+  CHECK(h2->vhs.available);
+  CHECK(h2->mass_kg == jet->mass_kg);
+  CHECK(h2->vhs.d_ref_m == jet->vhs.d_ref_m);
+  CHECK(h2->vhs.omega == jet->vhs.omega);
+  CHECK(h2->modes.rot_dof == 2);
+  CHECK(h2->modes.vib_dof == 0);
+  CHECK(std::abs(h2->mass_kg / 3.3475e-27 - 1.0) < 1e-3);
+}

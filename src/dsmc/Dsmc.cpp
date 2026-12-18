@@ -31,6 +31,12 @@ constexpr int kFaceExit = 0, kFaceSpecular = 1, kFacePeriodic = 2, kFaceWall = 3
 constexpr int kWallQuantities = 4;
 constexpr int kWallCols = 6 * kWallQuantities;
 
+// Boundary regions of the move kernel: the six faces (0 ... 5) and up to 8 patches (6 ...), M7.2.
+constexpr int kMaxPatches = 8;
+constexpr int kMaxRegions = 6 + kMaxPatches;
+// Boundary-flux tallies (out counts, per species) share the reduction array with the other step sums.
+constexpr int kMaxFluxRegions = kMaxRegions;
+
 constexpr int kMaxChannels = 64;
 constexpr int kMaxDsmcSpecies = 8;
 
@@ -74,7 +80,8 @@ struct MigrantRecord {
 // Per-species slots after the global ones: particle count, momentum (3), energy.
 constexpr int kSpeciesSlots = 5;
 constexpr int kStepGlobal = kStepTallies + kNumParticleStatus;
-constexpr int kStepSlots = kStepGlobal + kSpeciesSlots * kMaxDsmcSpecies + kWallCols;  // upper bound (host array)
+constexpr int kStepSlots =
+    kStepGlobal + kSpeciesSlots * kMaxDsmcSpecies + kWallCols + kMaxFluxRegions * kMaxDsmcSpecies;  // upper bound (host array)
 
 // Move step and its reduction in one kernel: every particle adds its surface
 // tallies and final status to the step sums directly, so no per-particle tally
@@ -100,8 +107,17 @@ struct MoveKernel {
   std::uint64_t seed;
   double dt;
   std::uint32_t max_interactions;
-  Kokkos::Array<int, 6> face_type;               // kFaceExit ... kFaceWall per face
-  Kokkos::Array<SurfaceProperties, 6> face_surface{};  // walls: fully diffuse at T_w, wall velocity
+  Kokkos::Array<int, kMaxRegions> face_type;               // kFaceExit ... kFaceWall per region (faces, patches)
+  Kokkos::Array<SurfaceProperties, kMaxRegions> face_surface{};  // walls: fully diffuse at T_w, wall velocity
+  // Patches (regions 6 ...): face and tangential rectangle; region_flux: out-count tally of exits (-1: none)
+  int num_patches = 0;
+  bool axisymmetric = false;  // M7.3: motion in the (x, y = r) plane, rotation back into the plane after the move
+  bool weighted = false;      // M7.4: tallies carry the weight of the particle (else unit weight, scaled by W later)
+  Kokkos::Array<int, kMaxRegions> region_face{};
+  Kokkos::Array<int, kMaxRegions> region_flux{};
+  Kokkos::Array<Vec3, kMaxRegions> region_lo{}, region_hi{};
+  int flux_base = 0;                             // first boundary-flux slot (sampling only)
+  int num_species = 0;
   int wall_cols = 0;                             // kWallCols with wall faces (sampling only)
   int wall_base = 0;                             // first wall slot
   bool per_species = false;                      // sampling: per-species slots after kStepGlobal
@@ -144,19 +160,23 @@ struct MoveKernel {
     Vec3 dp_sum, dl_sum;
     double de_sum = 0.0, de_pos = 0.0, de_neg = 0.0;
     const bool surf = surface.extent(0) > 0;
+    const double t_move = t;  // time moved in this step (axisymmetric rotation)
+    const double wi = weighted ? p.weight(i) : 1.0;
 
     while (t > 0.0 && status == ParticleStatus::Active) {
       if (!is_finite(pos) || !is_finite(vel)) {
         status = ParticleStatus::Invalid;
         break;
       }
-      if (norm2(vel) == 0.0) break;  // at rest: stays in place for this step
+      // axisymmetric: the path in the (x, y) plane only, the azimuthal velocity w = v_z acts at the rotation
+      const Vec3 vm = axisymmetric ? Vec3(vel.x, vel.y, 0.0) : vel;
+      if (norm2(vm) == 0.0) break;  // at rest: stays in place for this step
       int axis = -1;
-      const double t_exit = box_exit_time(box, pos, vel, axis);
+      const double t_exit = box_exit_time(box, pos, vm, axis);
       const double t_lim = Kokkos::fmin(t, t_exit);
-      const RayHit hit = geo.closest_hit(pos, vel, t_lim, ignore);
+      const RayHit hit = geo.closest_hit(pos, vm, t_lim, ignore);
       if (hit.valid()) {
-        pos = pos + hit.t * vel;
+        pos = pos + hit.t * vm;
         t -= hit.t;
         const Vec3 n = geo.mesh.normal(hit.triangle);
         const bool front = dot(vel, n) < 0.0;
@@ -192,25 +212,37 @@ struct MoveKernel {
         (de >= 0.0 ? de_pos : de_neg) += de;
         if (surf) {
           const int tr = hit.triangle;
-          Kokkos::atomic_add(&surface(tr, kSurfPx), dp.x);
-          Kokkos::atomic_add(&surface(tr, kSurfPy), dp.y);
-          Kokkos::atomic_add(&surface(tr, kSurfPz), dp.z);
-          Kokkos::atomic_add(&surface(tr, kSurfE), de);
-          Kokkos::atomic_add(&surface(tr, de >= 0.0 ? kSurfEPos : kSurfENeg), de);
-          Kokkos::atomic_add(&surface(tr, kSurfHits), 1.0);
+          Kokkos::atomic_add(&surface(tr, kSurfPx), dp.x * wi);
+          Kokkos::atomic_add(&surface(tr, kSurfPy), dp.y * wi);
+          Kokkos::atomic_add(&surface(tr, kSurfPz), dp.z * wi);
+          Kokkos::atomic_add(&surface(tr, kSurfE), de * wi);
+          Kokkos::atomic_add(&surface(tr, de >= 0.0 ? kSurfEPos : kSurfENeg), de * wi);
+          Kokkos::atomic_add(&surface(tr, kSurfHits), wi);
         }
         pos = pos + geo.surface_offset_m * n_gas;
         ignore = hit.triangle;
         continue;
       }
       if (t_exit <= t) {
-        pos = pos + t_exit * vel;
+        pos = pos + t_exit * vm;
         t -= t_exit;
         const bool upper = vel[axis] > 0.0;
         const int face = 2 * axis + (upper ? 1 : 0);
-        const int ft = face_type[face];
+        int region = face;
+        for (int r = 6; r < 6 + num_patches; ++r) {
+          if (region_face[r] != face) continue;
+          bool inside = true;
+          for (int a = 0; a < 3; ++a)
+            if (a != axis && (pos[a] < region_lo[r][a] || pos[a] > region_hi[r][a])) inside = false;
+          if (inside) {
+            region = r;
+            break;
+          }
+        }
+        const int ft = face_type[region];
         if (ft == kFaceExit) {
           status = ParticleStatus::Exited;
+          if (flux_base > 0 && region_flux[region] >= 0) s[flux_base + region_flux[region] * num_species + sp] += wi;
           break;
         }
         if (in_step >= max_interactions) {
@@ -229,13 +261,14 @@ struct MoveKernel {
           continue;
         }
         // diffuse wall (same random stream as a body interaction)
-        const SurfaceProperties& w = face_surface[face];
+        const SurfaceProperties& w = face_surface[region];
         Vec3 n_gas;
         n_gas[axis] = upper ? -1.0 : 1.0;
         pos[axis] = upper ? box.hi[axis] : box.lo[axis];
         RandomStream rng(seed, id, k + 1u, RngStream::SurfaceInteraction);
         const Vec3 v_in = vel;
         const double e_int_in = e_rot + e_vib;
+        // domain walls are always diffuse Maxwell walls
         const ScatteringResult res = scatter_particle(vel, w.wall_velocity, n_gas, sm, e_rot, e_vib, w, rng);
         vel = res.velocity_out;
         e_rot = res.e_rot_out;
@@ -245,20 +278,50 @@ struct MoveKernel {
           status = ParticleStatus::Invalid;
           break;
         }
-        if (wall_cols > 0) {
+        if (wall_cols > 0 && region < 6) {
           const Vec3 dp = m * (v_in - vel);
           const double de = 0.5 * m * (norm2(v_in - w.wall_velocity) - norm2(vel - w.wall_velocity)) +
                             (e_int_in - e_rot - e_vib);
           const int c = wall_base + kWallQuantities * face;
-          s[c] += dp.x;
-          s[c + 1] += dp.y;
-          s[c + 2] += dp.z;
-          s[c + 3] += de;
+          s[c] += dp.x * wi;
+          s[c + 1] += dp.y * wi;
+          s[c + 2] += dp.z * wi;
+          s[c + 3] += de * wi;
         }
         continue;
       }
-      pos = pos + t * vel;
+      pos = pos + t * vm;
       t = 0.0;
+    }
+    if (axisymmetric && status == ParticleStatus::Active) {
+      // rotate the particle about the axis back into the plane z = 0: the azimuthal displacement w t_move
+      // increases the radius, the velocity turns with it (speed unchanged)
+      const double zz = vel.z * t_move;
+      const double r = Kokkos::sqrt(pos.y * pos.y + zz * zz);
+      if (r > 0.0) {
+        const double c = pos.y / r, sn = zz / r;
+        const double vy = vel.y * c + vel.z * sn;
+        const double w = -vel.y * sn + vel.z * c;
+        vel.y = vy;
+        vel.z = w;
+        pos.y = r;
+        if (r > box.hi.y) {
+          // the rotation carried the particle through the outer radius of the box: mirror (specular), leave
+          // (outflow) or sit on it (wall: the diffuse re-emission of a box wall is not applied here; the walls
+          // of the pump are bodies)
+          const int ft = face_type[3];
+          if (ft == kFaceSpecular) {
+            pos.y = Kokkos::fmax(2.0 * box.hi.y - r, 0.0);
+            vel.y = -vel.y;
+          } else if (ft == kFaceExit) {
+            status = ParticleStatus::Exited;
+            if (flux_base > 0 && region_flux[3] >= 0) s[flux_base + region_flux[3] * num_species + sp] += wi;
+          } else {
+            pos.y = box.hi.y;
+          }
+        }
+      }
+      pos.z = 0.5 * (box.lo.z + box.hi.z);
     }
     p.set_position(i, pos);
     p.set_velocity(i, vel);
@@ -291,15 +354,15 @@ struct MoveKernel {
         }
       }
     }
-    s[kTallyPx] += dp_sum.x;
-    s[kTallyPy] += dp_sum.y;
-    s[kTallyPz] += dp_sum.z;
-    s[kTallyLx] += dl_sum.x;
-    s[kTallyLy] += dl_sum.y;
-    s[kTallyLz] += dl_sum.z;
-    s[kTallyE] += de_sum;
-    s[kTallyEPos] += de_pos;
-    s[kTallyENeg] += de_neg;
+    s[kTallyPx] += dp_sum.x * wi;
+    s[kTallyPy] += dp_sum.y * wi;
+    s[kTallyPz] += dp_sum.z * wi;
+    s[kTallyLx] += dl_sum.x * wi;
+    s[kTallyLy] += dl_sum.y * wi;
+    s[kTallyLz] += dl_sum.z * wi;
+    s[kTallyE] += de_sum * wi;
+    s[kTallyEPos] += de_pos * wi;
+    s[kTallyENeg] += de_neg * wi;
     s[kStepInteractions] += static_cast<double>(in_step);
     const int st = static_cast<int>(status) < kNumParticleStatus ? static_cast<int>(status)
                                                                  : static_cast<int>(ParticleStatus::Invalid);
@@ -308,10 +371,10 @@ struct MoveKernel {
       // active particles only (slots of ended particles wait for compaction)
       double* q = s + kStepGlobal + kSpeciesSlots * static_cast<int>(sp);
       q[0] += status == ParticleStatus::Active ? 1.0 : 0.0;
-      q[1] += dp_sum.x;
-      q[2] += dp_sum.y;
-      q[3] += dp_sum.z;
-      q[4] += de_sum;
+      q[1] += dp_sum.x * wi;
+      q[2] += dp_sum.y * wi;
+      q[3] += dp_sum.z * wi;
+      q[4] += de_sum * wi;
     }
   }
 };
@@ -349,6 +412,128 @@ struct InjectKernel {
   }
 };
 
+// Injection with variable weights (M7.4): the candidates of a channel represent W_min molecules each (W_min: smallest
+// weight of the cells the channel touches); a candidate starting in a cell of weight W survives with probability
+// W_min / W and becomes a particle of weight W. Sums: weights per boundary-flux column, then the accepted count per
+// species.
+struct InjectKernelW {
+  using value_type = double[];
+  using size_type = std::size_t;
+  size_type value_count = 0;
+  ParticleStorage p;
+  Kokkos::View<double*> dt_rem;
+  DeviceInflow inflow;
+  Kokkos::Array<std::uint64_t, kMaxChannels + 1> offsets;
+  Kokkos::View<const double*> channel_wmin;
+  DeviceGrid grid;
+  Kokkos::View<const double*> cell_weight;
+  int channels;
+  int flux_cols;
+  int nsp;
+  std::size_t base;
+  std::uint64_t first_id;
+  std::uint64_t seed;
+  double dt;
+  KOKKOS_INLINE_FUNCTION void init(value_type s) const {
+    for (std::size_t k = 0; k < value_count; ++k) s[k] = 0.0;
+  }
+  KOKKOS_INLINE_FUNCTION void join(value_type d, const value_type s) const {
+    for (std::size_t k = 0; k < value_count; ++k) d[k] += s[k];
+  }
+  KOKKOS_INLINE_FUNCTION void operator()(const std::size_t j, value_type s) const {
+    int ch = 0;
+    while (ch + 1 < channels && j >= offsets[ch + 1]) ++ch;
+    const std::size_t i = base + j;
+    const std::uint64_t id = first_id + j;
+    RandomStream rng(seed, id, 0u, RngStream::Injection);
+    const InflowSample smp = inflow.sample_channel(ch, rng);
+    const double W = cell_weight(grid.cell_of(smp.position));
+    const bool accept = rng.uniform() * W < channel_wmin(ch);
+    p.set_position(i, smp.position);
+    p.set_velocity(i, smp.velocity);
+    p.species(i) = smp.species;
+    p.particle_id(i) = id;
+    p.weight(i) = W;
+    p.interactions(i) = 0u;
+    p.e_rot(i) = smp.e_rot;
+    p.e_vib(i) = smp.e_vib;
+    p.status(i) = static_cast<std::uint8_t>(accept ? ParticleStatus::Active : ParticleStatus::Free);
+    dt_rem(i) = rng.uniform() * dt;
+    if (accept) {
+      s[flux_cols + static_cast<int>(smp.species)] += 1.0;
+      const int tally = inflow.channels(ch).tally;
+      if (tally >= 0) s[tally * nsp + static_cast<int>(smp.species)] += W;
+    }
+  }
+};
+
+// Weight adjustment after the move (M7.4): a particle of weight w that is now in a cell of weight W becomes
+// k = floor(w / W + U) particles of weight W (k = 0 deletes it, k >= 2 clones it). The number of molecules is
+// conserved on average. Counts: sums of the clones and of the deleted particles.
+struct WeightAdjust {
+  ParticleStorage p;
+  DeviceGrid grid;
+  Kokkos::View<const double*> cell_weight;
+  std::uint64_t seed, step;
+  KOKKOS_INLINE_FUNCTION int copies(std::size_t i) const {
+    if (p.status(i) != static_cast<std::uint8_t>(ParticleStatus::Active)) return 1;
+    const double q = p.weight(i) / cell_weight(grid.cell_of(p.position(i)));
+    if (Kokkos::fabs(q - 1.0) < 1e-12) return 1;
+    RandomStream rng(seed, p.particle_id(i), static_cast<std::uint32_t>(step), RngStream::WeightAdjust);
+    return static_cast<int>(Kokkos::floor(q + rng.uniform()));
+  }
+};
+struct WeightCount : WeightAdjust {
+  using value_type = double[];
+  using size_type = std::size_t;
+  size_type value_count = 2;  // clones, deleted
+  KOKKOS_INLINE_FUNCTION void init(value_type s) const { s[0] = s[1] = 0.0; }
+  KOKKOS_INLINE_FUNCTION void join(value_type d, const value_type s) const {
+    d[0] += s[0];
+    d[1] += s[1];
+  }
+  KOKKOS_INLINE_FUNCTION void operator()(const std::size_t i, value_type s) const {
+    if (p.status(i) != static_cast<std::uint8_t>(ParticleStatus::Active)) return;
+    const int k = copies(i);
+    if (k == 0) s[1] += 1.0;
+    if (k > 1) s[0] += static_cast<double>(k - 1);
+  }
+};
+struct WeightApply : WeightAdjust {
+  using value_type = std::size_t;
+  Kokkos::View<double*> dt_rem;
+  std::size_t base;        // first slot of the clones
+  std::uint64_t first_id;  // id of the first clone
+  double dt;
+  KOKKOS_INLINE_FUNCTION void operator()(const std::size_t i, std::size_t& update, const bool final) const {
+    if (p.status(i) != static_cast<std::uint8_t>(ParticleStatus::Active)) return;
+    const int k = copies(i);
+    const std::size_t extra = k > 1 ? static_cast<std::size_t>(k - 1) : 0;
+    if (final) {
+      const double W = cell_weight(grid.cell_of(p.position(i)));
+      if (k == 0) {
+        p.status(i) = static_cast<std::uint8_t>(ParticleStatus::Free);
+      } else {
+        p.weight(i) = W;
+        for (std::size_t e = 0; e < extra; ++e) {
+          const std::size_t j = base + update + e;
+          p.set_position(j, p.position(i));
+          p.set_velocity(j, p.velocity(i));
+          p.weight(j) = W;
+          p.species(j) = p.species(i);
+          p.particle_id(j) = first_id + update + e;
+          p.status(j) = static_cast<std::uint8_t>(ParticleStatus::Active);
+          p.interactions(j) = p.interactions(i);
+          p.e_rot(j) = p.e_rot(i);
+          p.e_vib(j) = p.e_vib(i);
+          dt_rem(j) = dt;
+        }
+      }
+    }
+    update += extra;
+  }
+};
+
 struct FillKernel {
   ParticleStorage p;
   Kokkos::View<double*> dt_rem;
@@ -363,6 +548,11 @@ struct FillKernel {
   std::uint64_t seed;
   double dt, weight;
   bool has_closed;
+  bool axisymmetric = false;  // positions: x uniform, r^2 uniform, z in the plane
+  // variable weights (M7.4): particle j starts in cell fill_cell(j) (inside `box`) and gets the weight of the cell
+  Kokkos::View<const int*> fill_cell{};
+  DeviceGrid grid{};
+  Kokkos::View<const double*> cell_weight{};
   std::size_t base = 0;  // first storage slot
   KOKKOS_INLINE_FUNCTION void operator()(const std::size_t j) const {
     const std::size_t i = base + j;
@@ -371,15 +561,30 @@ struct FillKernel {
     const double x = rng.uniform();
     std::uint32_t sp = 0;
     while (sp + 1 < species_cdf.extent(0) && x >= species_cdf(sp)) ++sp;
-    const Vec3 pos(box.lo.x + (box.hi.x - box.lo.x) * rng.uniform(), box.lo.y + (box.hi.y - box.lo.y) * rng.uniform(),
-                   box.lo.z + (box.hi.z - box.lo.z) * rng.uniform());
+    Aabb ob = box;
+    double w_i = weight;
+    if (fill_cell.extent(0) > 0) {
+      const int c = fill_cell(j);
+      const Aabb cb = grid.cell_box(c);
+      for (int a = 0; a < 3; ++a) {
+        ob.lo[a] = Kokkos::fmax(box.lo[a], cb.lo[a]);
+        ob.hi[a] = Kokkos::fmin(box.hi[a], cb.hi[a]);
+      }
+      w_i = cell_weight(c);
+    }
+    Vec3 pos(ob.lo.x + (ob.hi.x - ob.lo.x) * rng.uniform(), ob.lo.y + (ob.hi.y - ob.lo.y) * rng.uniform(),
+             ob.lo.z + (ob.hi.z - ob.lo.z) * rng.uniform());
+    if (axisymmetric) {
+      pos.y = Kokkos::sqrt(ob.lo.y * ob.lo.y + (ob.hi.y * ob.hi.y - ob.lo.y * ob.lo.y) * rng.uniform());
+      pos.z = 0.5 * (ob.lo.z + ob.hi.z);
+    }
     const double s = sigma(sp);
     const Vec3 vel = u + s * Vec3(rng.normal(), rng.normal(), rng.normal());
     p.set_position(i, pos);
     p.set_velocity(i, vel);
     p.species(i) = sp;
     p.particle_id(i) = id;
-    p.weight(i) = weight;
+    p.weight(i) = w_i;
     p.interactions(i) = 0u;
     p.e_rot(i) = sample_rotational_energy(modes(sp).rot_dof, T, rng);
     p.e_vib(i) = sample_vibrational_energy(modes(sp).vib, modes(sp).theta_v, T, rng);
@@ -654,12 +859,13 @@ struct CellCandidates {
   Kokkos::View<const double*> sg_max;
   Kokkos::View<double*> remainder;
   Kokkos::View<std::uint64_t*> cand;
-  double weight_dt;  // W dt
+  Kokkos::View<const double*> weight;  // W per cell
+  double dt;
   KOKKOS_INLINE_FUNCTION void operator()(const int c) const {
     const int n = offset(c + 1) - offset(c);
     std::uint64_t k = 0;
     if (n >= 2) {
-      const double expected = 0.5 * n * (n - 1.0) * weight_dt * sg_max(c) / volume(c) + remainder(c);
+      const double expected = 0.5 * n * (n - 1.0) * (weight(c) * dt) * sg_max(c) / volume(c) + remainder(c);
       k = static_cast<std::uint64_t>(Kokkos::floor(expected));
       remainder(c) = expected - static_cast<double>(k);
     }
@@ -983,9 +1189,11 @@ struct CellMoments {
   Kokkos::View<const std::uint64_t*> acc;
   Kokkos::View<double**, Kokkos::LayoutLeft> sum;
   int nsp;
+  bool per_species = false;  // mixtures: per species also sum v (3 components) and |v|^2 (columns kCellMom + 2 nsp + 4 q)
   KOKKOS_INLINE_FUNCTION void operator()(const int c) const {
     double n = 0, ms = 0, mx = 0, my = 0, mz = 0, mv2 = 0, erot = 0, dof = 0;
     double cnt[kMaxDsmcSpecies] = {}, evib[kMaxDsmcSpecies] = {};
+    double qx[kMaxDsmcSpecies] = {}, qy[kMaxDsmcSpecies] = {}, qz[kMaxDsmcSpecies] = {}, q2[kMaxDsmcSpecies] = {};
     const int j1 = offset(c + 1);
     for (int j = offset(c); j < j1; ++j) {
       const int i = list(j);
@@ -1008,6 +1216,12 @@ struct CellMoments {
         const bool hit = q == sp;
         cnt[q] += hit ? 1.0 : 0.0;
         evib[q] += hit ? ev : 0.0;
+        if (per_species) {
+          qx[q] += hit ? v.x : 0.0;
+          qy[q] += hit ? v.y : 0.0;
+          qz[q] += hit ? v.z : 0.0;
+          q2[q] += hit ? norm2(v) : 0.0;
+        }
       }
     }
     sum(c, kCellN) += n;
@@ -1026,6 +1240,13 @@ struct CellMoments {
       if (q < nsp) {
         sum(c, kCellMom + 2 * q) += cnt[q];
         sum(c, kCellMom + 2 * q + 1) += evib[q];
+        if (per_species) {
+          const int b = kCellMom + 2 * nsp + 4 * q;
+          sum(c, b) += qx[q];
+          sum(c, b + 1) += qy[q];
+          sum(c, b + 2) += qz[q];
+          sum(c, b + 3) += q2[q];
+        }
       }
     }
   }
@@ -1043,6 +1264,40 @@ struct MaxSpeed {
 }  // namespace
 
 // ============================================================================
+
+// W per cell (M7.4): reference weight x radial factor x factors of the regions that contain the cell centre.
+std::vector<double> make_cell_weights(const DsmcSettings& s, const DeviceGrid& g) {
+  std::vector<double> w(static_cast<std::size_t>(g.num_cells()), s.particle_weight);
+  if (!s.weights.variable()) return w;
+  for (int c = 0; c < g.num_cells(); ++c) {
+    const Vec3 ctr = g.cell_box(c).center();
+    double f = 1.0;
+    if (s.weights.radial) f *= ctr.y / s.weights.reference_radius_m;
+    for (const WeightRegion& r : s.weights.regions) {
+      bool inside = true;
+      for (int a = 0; a < 3; ++a) {
+        if (s.axisymmetric && a == 2) continue;
+        if (ctr[a] < r.range_lo[a] || ctr[a] > r.range_hi[a]) inside = false;
+      }
+      if (inside) f *= r.factor;
+    }
+    w[static_cast<std::size_t>(c)] = s.particle_weight * f;
+  }
+  return w;
+}
+
+namespace {
+// Share per species of gas.species for a composition given by names (empty: the gas mixture).
+std::vector<double> resolve_shares(const GasSection& gas, const SpeciesShares& sh) {
+  std::vector<double> out;
+  if (sh.empty()) return out;
+  out.assign(gas.species.size(), 0.0);
+  for (const auto& [name, x] : sh)
+    for (std::size_t i = 0; i < gas.species.size(); ++i)
+      if (gas.species[i].name == name) out[i] = x;
+  return out;
+}
+}  // namespace
 
 DsmcSettings resolve_dsmc_settings(const SimulationConfig& cfg, const Domain& domain,
                                    std::optional<double> cell_size_override_m) {
@@ -1081,13 +1336,38 @@ DsmcSettings resolve_dsmc_settings(const SimulationConfig& cfg, const Domain& do
   s.cell_size_automatic = cfg.dsmc.cell_size_mode == ParameterMode::Automatic;
   s.cell_size_m = s.cell_size_automatic ? std::min(0.5 * s.lambda_inf_m, l_max / 16.0) : *cfg.dsmc.cell_size_m;
   if (cell_size_override_m) s.cell_size_m = *cell_size_override_m;
-  const DeviceGrid g = make_device_grid(domain, s.cell_size_m, s.grid.max_cells);
-  const double dx_min = std::min({g.cell_size.x, g.cell_size.y, g.cell_size.z});
+  s.axisymmetric = cfg.dsmc.dimension == DsmcDimension::Axisymmetric;
+  s.grid.axisymmetric = s.axisymmetric;
+  s.grid.profile = cfg.dsmc.cell_size_profile;
+  if (s.axisymmetric && cfg.dsmc.boundary != DomainBoundary::Specular)
+    throw std::invalid_argument("DSMC: dimension axisymmetric needs boundary: specular (patches, emitters, faces)");
+  if (s.axisymmetric && cfg.dsmc.cell_size_mode == ParameterMode::Automatic && cfg.dsmc.cell_size_pilot)
+    throw std::invalid_argument("DSMC: dimension axisymmetric: set cell_size_pilot: false (the pilot is not axisymmetric)");
+  const DeviceGrid g = make_device_grid(domain, s.cell_size_m, s.grid.max_cells, s.axisymmetric, s.grid.profile, false);
+  // volume of the gas box (host): the graded nodes have no device views here
+  const double box_volume = s.axisymmetric ? constants::pi * e.y * e.y * e.x : e.x * e.y * e.z;
+  const double dx_min = s.axisymmetric ? std::min(g.cell_size.x, g.cell_size.y)
+                                       : std::min({g.cell_size.x, g.cell_size.y, g.cell_size.z});
   const double v_char = cfg.derived.freestream_speed_mps + 3.0 * s.c_mp_inf_mps;
 
   s.timestep_automatic = cfg.dsmc.timestep_mode == ParameterMode::Automatic;
   s.timestep_s = s.timestep_automatic ? std::min(0.1 * s.tau_inf_s, dx_min / (4.0 * v_char)) : *cfg.dsmc.timestep_s;
-  s.particle_weight = n * g.cell_volume() / cfg.dsmc.particles_per_cell_target;
+  // axisymmetric: the mean cell volume (cells near the axis hold fewer particles; radial weights: M7.4)
+  s.particle_weight = n * (box_volume / (static_cast<double>(g.nx) * g.ny * g.nz)) / cfg.dsmc.particles_per_cell_target;
+  const WeightingSection& wc = cfg.dsmc.weights;
+  if (wc.variable() || wc.reference_weight) {
+    s.weights.radial = wc.radial;
+    s.weights.regions = wc.regions;
+    s.weights.reference_radius_m = wc.reference_radius_m ? *wc.reference_radius_m : domain.box.hi.y;
+    if (wc.radial && g.graded && !wc.reference_weight)
+      throw std::invalid_argument("DSMC: radial weights with a graded grid need dsmc.weights.reference_weight");
+    if (wc.radial) {
+      // particles_per_cell_target at the reference radius: ring volume 2 pi r_ref dr dx
+      const double v_ref = 2.0 * 3.14159265358979323846 * s.weights.reference_radius_m * g.cell_size.y * g.cell_size.x;
+      s.particle_weight = n * v_ref / cfg.dsmc.particles_per_cell_target;
+    }
+    if (wc.reference_weight) s.particle_weight = *wc.reference_weight;
+  }
 
   s.warmup_automatic = !cfg.dsmc.warmup_steps.has_value();
   if (s.warmup_automatic) {
@@ -1107,12 +1387,46 @@ DsmcSettings resolve_dsmc_settings(const SimulationConfig& cfg, const Domain& do
       case FaceType::Periodic: fb.type = DsmcFace::Periodic; break;
       case FaceType::Wall: fb.type = DsmcFace::Wall; break;
       case FaceType::Inflow: fb.type = DsmcFace::Inflow; break;
+      case FaceType::Outflow: fb.type = DsmcFace::Outflow; break;
       default: fb.type = DsmcFace::Specular;
     }
+    fb.shares = resolve_shares(cfg.gas, d.species);
     fb.temperature_K = d.temperature_K;
     fb.velocity_mps = d.velocity_mps;
     fb.number_density_m3 = d.number_density_m3;
     fb.fill_depth_m = d.fill_depth_m;
+  }
+  for (const DomainPatch& d : cfg.dsmc.patches) {
+    DsmcPatch pt;
+    pt.name = d.name;
+    pt.face = d.face;
+    switch (d.type) {
+      case FaceType::Wall: pt.type = DsmcFace::Wall; break;
+      case FaceType::Inflow: pt.type = DsmcFace::Inflow; break;
+      case FaceType::Outflow: pt.type = DsmcFace::Outflow; break;
+      default: pt.type = DsmcFace::Specular;
+    }
+    pt.lo = d.range_lo;
+    pt.hi = d.range_hi;
+    pt.temperature_K = d.temperature_K;
+    pt.velocity_mps = d.velocity_mps;
+    pt.number_density_m3 = d.number_density_m3;
+    pt.shares = resolve_shares(cfg.gas, d.species);
+    s.patches.push_back(pt);
+  }
+  for (const DomainEmitter& d : cfg.dsmc.emitters) {
+    DsmcEmitter em;
+    em.name = d.name;
+    em.axis = d.axis;
+    em.direction = d.direction;
+    em.position_m = d.position_m;
+    em.lo = d.range_lo;
+    em.hi = d.range_hi;
+    em.temperature_K = d.temperature_K;
+    em.velocity_mps = d.velocity_mps;
+    em.number_density_m3 = d.number_density_m3;
+    em.shares = resolve_shares(cfg.gas, d.species);
+    s.emitters.push_back(em);
   }
   switch (cfg.dsmc.collision_kernel) {
     case CollisionKernelMode::PerCell: s.collision_kernel = CollisionKernel::PerCell; break;
@@ -1122,7 +1436,12 @@ DsmcSettings resolve_dsmc_settings(const SimulationConfig& cfg, const Domain& do
   }
   s.collision_team_size = static_cast<int>(cfg.dsmc.collision_team_size);
   s.reorder_interval = cfg.dsmc.reorder_interval;
-  const double expected = n * g.cell_volume() * g.num_cells() / s.particle_weight;
+  double expected = n * g.total_volume() / s.particle_weight;
+  if (s.weights.variable()) {
+    expected = 0.0;
+    const std::vector<double> cw = make_cell_weights(s, g);
+    for (int c = 0; c < g.num_cells(); ++c) expected += n * g.volume(c) / cw[static_cast<std::size_t>(c)];
+  }
   s.max_particles = cfg.dsmc.max_particles ? *cfg.dsmc.max_particles
                                            : static_cast<std::uint64_t>(std::max(1.0e6, 6.0 * expected));
   return s;
@@ -1177,8 +1496,26 @@ struct DsmcSimulation::Impl {
   std::array<std::vector<double>, kWallCols> wall_series;  // per sampled step (wall faces only)
   int wall_cols = 0;
   bool inject_on = false;  // open box or inflow faces
-  Kokkos::Array<int, 6> face_type{};
-  Kokkos::Array<SurfaceProperties, 6> face_surface{};
+  // variable weights (M7.4): W per cell, smallest W of the cells of every inflow channel
+  bool variable_weights = false;
+  Kokkos::View<double*> cell_weight;
+  std::vector<double> cell_weight_host;
+  Kokkos::View<double*> channel_wmin;
+  std::vector<double> channel_wmin_host;
+  Kokkos::Array<int, kMaxRegions> face_type{};
+  Kokkos::Array<SurfaceProperties, kMaxRegions> face_surface{};
+  // Patches and boundary-flux tallies (M7.2)
+  int num_patches = 0;
+  Kokkos::Array<int, kMaxRegions> region_face{};
+  Kokkos::Array<int, kMaxRegions> region_flux{};
+  Kokkos::Array<Vec3, kMaxRegions> region_lo{}, region_hi{};
+  struct FluxRegion {
+    std::string name, kind;
+  };
+  std::vector<FluxRegion> flux_regions;                 // slot = index
+  int flux_cols = 0;                                    // flux_regions * species (out counts in the step sums)
+  std::vector<double> inj_step;                         // injected particles of this step per (slot, species)
+  std::vector<std::vector<double>> flux_in_series, flux_out_series;  // per sampled step, [slot * nsp + species]
   std::uint64_t sampled = 0;
   std::vector<double> particles_sampled;  // active particles of this rank per sampled step
   double max_speed = 0.0;
@@ -1420,6 +1757,7 @@ struct DsmcSimulation::Impl {
     DsmcCounters counters;
     std::array<std::vector<double>, kHistoryQuantities> series;
     std::array<std::vector<double>, kWallCols> wall_series;
+    std::vector<std::vector<double>> flux_in_series, flux_out_series;
     std::vector<double> particles;  // per sampled step
     std::vector<double> species_count, species_E;
     std::vector<Vec3> species_P;
@@ -1431,6 +1769,8 @@ struct DsmcSimulation::Impl {
     t.counters = counters;
     t.series = series;
     t.wall_series = wall_series;
+    t.flux_in_series = flux_in_series;
+    t.flux_out_series = flux_out_series;
     t.particles = particles_sampled;
     t.species_count = species_count_sum;
     t.species_E = species_E_sum;
@@ -1458,6 +1798,7 @@ struct DsmcSimulation::Impl {
     t.sampled_particle_steps = u[10];
     for (auto& v : t.series) comm::sum(v.data(), v.size());  // same length on all ranks
     for (auto& v : t.wall_series) comm::sum(v.data(), v.size());
+    for (auto& v : t.flux_out_series) comm::sum(v.data(), v.size());  // injections are identical on all ranks
     comm::sum(t.particles.data(), t.particles.size());
     comm::sum(t.species_count.data(), t.species_count.size());
     comm::sum(t.species_E.data(), t.species_E.size());
@@ -1545,19 +1886,59 @@ struct DsmcSimulation::Impl {
     const int nch = static_cast<int>(inflow_host.channels.size());
     if (nch > kMaxChannels) throw std::runtime_error("too many inflow channels");
     Kokkos::Array<std::uint64_t, kMaxChannels + 1> off{};
+    std::fill(inj_step.begin(), inj_step.end(), 0.0);
     std::uint64_t total = 0;
     for (int c = 0; c < nch; ++c) {
       off[c] = total;
-      const double expected = inflow_host.channels[static_cast<std::size_t>(c)].rate_per_s * set.timestep_s /
-                              set.particle_weight;
+      const double w_candidate = variable_weights ? channel_wmin_host[static_cast<std::size_t>(c)] : set.particle_weight;
+      const double expected = inflow_host.channels[static_cast<std::size_t>(c)].rate_per_s * set.timestep_s / w_candidate;
       RandomStream rng(cfg.simulation.random_seed, step_index, static_cast<std::uint32_t>(c),
                        RngStream::InjectionCount);
       const auto k = static_cast<std::uint64_t>(std::floor(expected + rng.uniform()));
-      species_injected[inflow_host.channels[static_cast<std::size_t>(c)].species] += k;
+      const InflowChannel& chn = inflow_host.channels[static_cast<std::size_t>(c)];
+      if (!variable_weights) {
+        species_injected[chn.species] += k;
+        if (chn.tally >= 0) inj_step[static_cast<std::size_t>(chn.tally * nsp) + chn.species] += static_cast<double>(k);
+      }
       total += k;
     }
     off[nch] = total;
     if (total == 0) return;
+    if (variable_weights) {
+      // single rank only (checked in the constructor): candidates -> accepted particles of the weight of their cell
+      ensure_capacity(n + total);
+      InjectKernelW ik;
+      ik.value_count = static_cast<std::size_t>(flux_cols + nsp);
+      ik.p = cur;
+      ik.dt_rem = dt_cur;
+      ik.inflow = inflow;
+      ik.offsets = off;
+      ik.channel_wmin = channel_wmin;
+      ik.grid = grid.grid;
+      ik.cell_weight = cell_weight;
+      ik.channels = nch;
+      ik.flux_cols = flux_cols;
+      ik.nsp = nsp;
+      ik.base = n;
+      ik.first_id = next_id;
+      ik.seed = cfg.simulation.random_seed;
+      ik.dt = set.timestep_s;
+      Kokkos::View<double*, Kokkos::HostSpace> res("inject_sums", ik.value_count);
+      Kokkos::parallel_reduce("vleo::dsmc_inject_weighted", policy(0, total), ik, res);
+      Kokkos::fence();
+      double accepted = 0.0;
+      for (int k = 0; k < flux_cols; ++k) inj_step[static_cast<std::size_t>(k)] += res(static_cast<std::size_t>(k));
+      for (int q = 0; q < nsp; ++q) {
+        const double a = res(static_cast<std::size_t>(flux_cols + q));
+        species_injected[static_cast<std::size_t>(q)] += static_cast<std::uint64_t>(a);
+        accepted += a;
+      }
+      n += total;
+      n_active += static_cast<std::size_t>(accepted);
+      next_id += total;
+      counters.injected += static_cast<std::uint64_t>(accepted);
+      return;
+    }
     // several ranks: contiguous share of the injection indices (the particles
     // migrate to the owners of their cells after the move)
     const std::uint64_t j0 = total * static_cast<std::uint64_t>(me) / static_cast<std::uint64_t>(nranks);
@@ -1572,6 +1953,41 @@ struct DsmcSimulation::Impl {
     n_active += local;
     next_id += total;
     counters.injected += total;
+  }
+
+  // Weight adjustment after the move (M7.4, single rank).
+  void apply_weights() {
+    if (n == 0) return;
+    WeightCount wc;
+    wc.p = cur;
+    wc.grid = grid.grid;
+    wc.cell_weight = cell_weight;
+    wc.seed = cfg.simulation.random_seed;
+    wc.step = step_index;
+    Kokkos::View<double*, Kokkos::HostSpace> res("weight_counts", 2);
+    Kokkos::parallel_reduce("vleo::dsmc_weight_count", policy(0, n), wc, res);
+    Kokkos::fence();
+    const auto clones = static_cast<std::size_t>(res(0));
+    const auto deleted = static_cast<std::size_t>(res(1));
+    ensure_capacity(n + clones);
+    WeightApply wa;
+    wa.p = cur;
+    wa.grid = grid.grid;
+    wa.cell_weight = cell_weight;
+    wa.seed = cfg.simulation.random_seed;
+    wa.step = step_index;
+    wa.dt_rem = dt_cur;
+    wa.base = n;
+    wa.first_id = next_id;
+    wa.dt = set.timestep_s;
+    std::size_t total_clones = 0;
+    Kokkos::parallel_scan("vleo::dsmc_weight_apply", policy(0, n), wa, total_clones);
+    Kokkos::fence();
+    n += total_clones;
+    n_active = n_active + total_clones - deleted;
+    next_id += total_clones;
+    counters.weight_clones += total_clones;
+    counters.weight_deleted += deleted;
   }
 
   void bin() {
@@ -1612,8 +2028,8 @@ struct DsmcSimulation::Impl {
     const int nc = c_hi - c_lo;  // owned cells
     if (nc > 0)
       Kokkos::parallel_for("vleo::dsmc_candidates", IntPolicy(c_lo, c_hi),
-                         CellCandidates{offset, grid.collision_volume, sg_max, remainder, cand,
-                                        set.particle_weight * set.timestep_s});
+                         CellCandidates{offset, grid.collision_volume, sg_max, remainder, cand, cell_weight,
+                                        set.timestep_s});
     const CollisionPairOp model{cur, pairs, modes, pair_acc, nsp, cfg.simulation.random_seed,
                                static_cast<std::uint32_t>(step_index)};
     const bool per_cell = set.collision_kernel == CollisionKernel::PerCell ||
@@ -1683,11 +2099,23 @@ struct DsmcSimulation::Impl {
                   set.max_interactions_per_step,
                   face_type,
                   face_surface};
+    mk.num_patches = num_patches;
+    mk.axisymmetric = set.axisymmetric;
+    mk.weighted = variable_weights;
+    mk.region_face = region_face;
+    mk.region_flux = region_flux;
+    mk.region_lo = region_lo;
+    mk.region_hi = region_hi;
+    mk.num_species = nsp;
     if (sample) {
       mk.per_species = true;
       mk.wall_cols = wall_cols;
       mk.wall_base = kStepGlobal + kSpeciesSlots * nsp;
       mk.value_count = static_cast<std::size_t>(mk.wall_base + wall_cols);
+      if (flux_cols > 0) {
+        mk.flux_base = mk.wall_base + wall_cols;
+        mk.value_count = static_cast<std::size_t>(mk.flux_base + flux_cols);
+      }
     }
     if (decomposed) {
       mk.find_migrants = true;
@@ -1711,7 +2139,8 @@ struct DsmcSimulation::Impl {
     counters.surface_interactions += static_cast<std::uint64_t>(s[kStepInteractions]);
 
     if (sample) {
-      const double scale = set.particle_weight / set.timestep_s;  // per-step event sums -> rates
+      // per-step event sums -> rates (variable weights: the sums already carry the particle weights)
+      const double scale = (variable_weights ? 1.0 : set.particle_weight) / set.timestep_s;
       for (int k = 0; k < kHistoryTallies; ++k) series[static_cast<std::size_t>(k)].push_back(scale * s[k]);
       const Vec3 dp(s[kTallyPx], s[kTallyPy], s[kTallyPz]);
       const AeroAxes& ax = cfg.derived.aero_axes;
@@ -1720,6 +2149,10 @@ struct DsmcSimulation::Impl {
       series[kQPSide].push_back(scale * dot(dp, ax.side));
       for (int k = 0; k < wall_cols; ++k)
         wall_series[static_cast<std::size_t>(k)].push_back(scale * s[kStepGlobal + kSpeciesSlots * nsp + k]);
+      for (int k = 0; k < flux_cols; ++k) {
+        flux_out_series[static_cast<std::size_t>(k)].push_back(scale * s[kStepGlobal + kSpeciesSlots * nsp + wall_cols + k]);
+        flux_in_series[static_cast<std::size_t>(k)].push_back(scale * inj_step[static_cast<std::size_t>(k)]);
+      }
       for (int q = 0; q < nsp; ++q) {
         const double* v = s + kStepGlobal + kSpeciesSlots * q;
         species_count_sum[static_cast<std::size_t>(q)] += v[0];
@@ -1729,6 +2162,7 @@ struct DsmcSimulation::Impl {
     }
 
     migrate_after_move();
+    if (variable_weights) apply_weights();
     // Compact only when more than 5 % of the slots are no longer active
     // (deterministic decision; ended particles are skipped meanwhile).
     if (n - n_active > n / 20) {
@@ -1750,7 +2184,7 @@ struct DsmcSimulation::Impl {
       Profiler::Scope ps(prof, "dsmc.cell_state");
       if (c_hi > c_lo)  // owned cells (several ranks: the other cells have no particles here)
         Kokkos::parallel_for("vleo::dsmc_cell_state", IntPolicy(c_lo, c_hi),
-                             CellMoments{cur, offset, list, mass, modes, acc, state_sum, nsp});
+                             CellMoments{cur, offset, list, mass, modes, acc, state_sum, nsp, nsp > 1});
       ++state_steps;
     }
     last_sample = sample;
@@ -1787,6 +2221,17 @@ DsmcSimulation::DsmcSimulation(const SimulationConfig& cfg, const Geometry& geom
   s.inflow = upload(inflow);
   s.prof = Profiler(settings.profile || profiling_requested_by_environment());
   s.grid = make_collision_grid(inflow.domain, settings.cell_size_m, geometry, settings.grid);
+  // W per cell (uniform unless dsmc.weights): the collision kernel always reads the field
+  s.variable_weights = settings.weights.variable();
+  if (s.variable_weights && comm::size() > 1)
+    throw std::invalid_argument("DSMC: variable particle weights support one MPI rank only");
+  s.cell_weight_host = make_cell_weights(settings, s.grid.grid);
+  s.cell_weight = Kokkos::View<double*>("dsmc_cell_weight", s.cell_weight_host.size());
+  {
+    auto h = Kokkos::create_mirror_view(s.cell_weight);
+    for (std::size_t c = 0; c < s.cell_weight_host.size(); ++c) h(c) = s.cell_weight_host[c];
+    Kokkos::deep_copy(s.cell_weight, h);
+  }
 
   std::vector<SurfaceProperties> props(geometry.host.material_names.size(), make_surface_properties(cfg.surface));
   s.gsi.properties = to_device(props, "dsmc_surface_properties");
@@ -1830,6 +2275,24 @@ DsmcSimulation::DsmcSimulation(const SimulationConfig& cfg, const Geometry& geom
   // Face boundaries (dsmc.faces): resolved against the box boundary.
   std::vector<InflowChannel> face_channels;
   bool any_inflow_face = false;
+  const Aabb& dbox = inflow.domain.box;
+  for (int r = 0; r < kMaxRegions; ++r) s.region_flux[r] = -1;
+  auto add_flux_region = [&](const std::string& name, const char* kind) {
+    s.flux_regions.push_back({name, kind});
+    return static_cast<int>(s.flux_regions.size()) - 1;
+  };
+  auto add_channels = [&](const InflowModel& m) {
+    face_channels.insert(face_channels.end(), m.channels.begin(), m.channels.end());
+    any_inflow_face = true;
+  };
+  auto wall_surface = [](double T, const Vec3& u) {
+    SurfaceProperties w;
+    w.model = GSIModel::Maxwell;
+    w.diffuse_fraction = 1.0;
+    w.temperature_K = T;
+    w.wall_velocity = u;
+    return w;
+  };
   for (std::size_t f = 0; f < 6; ++f) {
     const DsmcFaceBoundary& fb = settings.faces[f];
     const int axis = static_cast<int>(f / 2);
@@ -1843,32 +2306,107 @@ DsmcSimulation::DsmcSimulation(const SimulationConfig& cfg, const Geometry& geom
         break;
       case DsmcFace::Specular: s.face_type[f] = kFaceSpecular; break;
       case DsmcFace::Periodic: s.face_type[f] = kFacePeriodic; break;
+      case DsmcFace::Outflow:
+        s.face_type[f] = kFaceExit;
+        s.region_flux[f] = add_flux_region(std::string(kFaceNames[f]), "face");
+        break;
       case DsmcFace::Inflow: {
         if (!(fb.temperature_K > 0.0) || !(fb.number_density_m3 > 0.0) || fb.fill_depth_m < 0.0 ||
             fb.fill_depth_m > inflow.domain.box.extent()[axis])
           throw std::invalid_argument("DSMC: an inflow face needs n > 0, T > 0 and 0 <= fill depth <= box extent");
         s.face_type[f] = kFaceExit;  // particles leaving through it are removed
-        const InflowModel m = InflowModel::create_face(inflow.domain, cfg.gas, static_cast<int>(f),
-                                                       fb.number_density_m3, fb.temperature_K, fb.velocity_mps);
-        face_channels.insert(face_channels.end(), m.channels.begin(), m.channels.end());
-        any_inflow_face = true;
+        const int slot = add_flux_region(std::string(kFaceNames[f]), "face");
+        s.region_flux[f] = slot;
+        const double plane = f % 2 == 0 ? dbox.lo[axis] : dbox.hi[axis];
+        add_channels(InflowModel::create_rect(inflow.domain, cfg.gas, static_cast<int>(f), plane, dbox.lo, dbox.hi,
+                                              fb.number_density_m3, fb.temperature_K, fb.velocity_mps, fb.shares,
+                                              slot, settings.axisymmetric));
         break;
       }
       case DsmcFace::Wall: {
         if (!(fb.temperature_K > 0.0) || fb.velocity_mps[axis] != 0.0)
           throw std::invalid_argument("DSMC: a wall face needs T > 0 and a tangential velocity");
         s.face_type[f] = kFaceWall;
-        SurfaceProperties w;
-        w.model = GSIModel::Maxwell;
-        w.diffuse_fraction = 1.0;
-        w.temperature_K = fb.temperature_K;
-        w.wall_velocity = fb.velocity_mps;
-        s.face_surface[f] = w;
+        s.face_surface[f] = wall_surface(fb.temperature_K, fb.velocity_mps);
         s.wall_cols = kWallCols;
         break;
       }
     }
   }
+
+  if (settings.axisymmetric) {
+    if (s.face_type[2] != kFaceSpecular)
+      throw std::invalid_argument("DSMC: axisymmetric: the face y_min is the axis and must be specular");
+    if (comm::size() > 1) throw std::invalid_argument("DSMC: axisymmetric runs support one MPI rank only");
+  }
+
+  // Patches (parts of faces) and emitters (injection planes), M7.2.
+  if ((!settings.patches.empty() || !settings.emitters.empty()) && settings.boundary != DsmcBoundary::Specular)
+    throw std::invalid_argument("DSMC: patches and emitters need the closed (specular) box");
+  if (settings.patches.size() > static_cast<std::size_t>(kMaxPatches))
+    throw std::invalid_argument("DSMC: at most 8 patches");
+  s.num_patches = static_cast<int>(settings.patches.size());
+  for (int i = 0; i < s.num_patches; ++i) {
+    const DsmcPatch& pt = settings.patches[static_cast<std::size_t>(i)];
+    const int r = 6 + i;
+    const int axis = pt.face / 2;
+    s.region_face[r] = pt.face;
+    for (int a = 0; a < 3; ++a) {
+      s.region_lo[r][a] = std::max(pt.lo[a], dbox.lo[a]);
+      s.region_hi[r][a] = std::min(pt.hi[a], dbox.hi[a]);
+      if (a != axis && !(s.region_lo[r][a] < s.region_hi[r][a]))
+        throw std::invalid_argument("DSMC: patch '" + pt.name + "' lies outside the domain face");
+    }
+    switch (pt.type) {
+      case DsmcFace::Specular: s.face_type[r] = kFaceSpecular; break;
+      case DsmcFace::Outflow:
+        s.face_type[r] = kFaceExit;
+        s.region_flux[r] = add_flux_region(pt.name, "patch");
+        break;
+      case DsmcFace::Inflow: {
+        if (!(pt.temperature_K > 0.0) || !(pt.number_density_m3 > 0.0))
+          throw std::invalid_argument("DSMC: inflow patch '" + pt.name + "' needs n > 0 and T > 0");
+        s.face_type[r] = kFaceExit;
+        const int slot = add_flux_region(pt.name, "patch");
+        s.region_flux[r] = slot;
+        const double plane = pt.face % 2 == 0 ? dbox.lo[axis] : dbox.hi[axis];
+        add_channels(InflowModel::create_rect(inflow.domain, cfg.gas, pt.face, plane, s.region_lo[r], s.region_hi[r],
+                                              pt.number_density_m3, pt.temperature_K, pt.velocity_mps, pt.shares,
+                                              slot, settings.axisymmetric));
+        break;
+      }
+      case DsmcFace::Wall:
+        if (!(pt.temperature_K > 0.0) || pt.velocity_mps[axis] != 0.0)
+          throw std::invalid_argument("DSMC: wall patch '" + pt.name + "' needs T > 0 and a tangential velocity");
+        s.face_type[r] = kFaceWall;
+        s.face_surface[r] = wall_surface(pt.temperature_K, pt.velocity_mps);
+        break;
+      default: throw std::invalid_argument("DSMC: patch '" + pt.name + "' has no valid type");
+    }
+  }
+  for (const DsmcEmitter& em : settings.emitters) {
+    if (!(em.temperature_K > 0.0) || !(em.number_density_m3 > 0.0))
+      throw std::invalid_argument("DSMC: emitter '" + em.name + "' needs n > 0 and T > 0");
+    if (!(em.position_m > dbox.lo[em.axis] && em.position_m < dbox.hi[em.axis]))
+      throw std::invalid_argument("DSMC: emitter '" + em.name + "' lies outside the domain");
+    Vec3 lo, hi;
+    for (int a = 0; a < 3; ++a) {
+      lo[a] = std::max(em.lo[a], dbox.lo[a]);
+      hi[a] = std::min(em.hi[a], dbox.hi[a]);
+      if (a != em.axis && !(lo[a] < hi[a]))
+        throw std::invalid_argument("DSMC: emitter '" + em.name + "' lies outside the domain");
+    }
+    const int slot = add_flux_region(em.name, "emitter");
+    add_channels(InflowModel::create_rect(inflow.domain, cfg.gas, 2 * em.axis + (em.direction > 0 ? 0 : 1),
+                                          em.position_m, lo, hi, em.number_density_m3, em.temperature_K,
+                                          em.velocity_mps, em.shares, slot, settings.axisymmetric));
+  }
+  if (face_channels.size() > static_cast<std::size_t>(kMaxChannels))
+    throw std::invalid_argument("DSMC: too many inflow channels (at most 64)");
+  s.flux_cols = static_cast<int>(s.flux_regions.size()) * s.nsp;
+  s.inj_step.assign(static_cast<std::size_t>(s.flux_cols), 0.0);
+  s.flux_in_series.assign(static_cast<std::size_t>(s.flux_cols), {});
+  s.flux_out_series.assign(static_cast<std::size_t>(s.flux_cols), {});
 
   // domain.clip_geometry: the geometry may cross faces only where they are
   // specular (the mirror image completes the body: symmetry planes, 2D slabs).
@@ -1893,6 +2431,31 @@ DsmcSimulation::DsmcSimulation(const SimulationConfig& cfg, const Geometry& geom
     for (const auto& c : face_channels) s.inflow_host.total_rate_per_s += c.rate_per_s;
     s.inflow = upload(s.inflow_host);
     s.inject_on = true;
+  }
+  if (s.variable_weights) {
+    // smallest weight of the cells every channel starts in (candidates of the thinned injection)
+    const DeviceGrid& g = s.grid.grid;
+    for (const InflowChannel& ch : s.inflow_host.channels) {
+      if (!s.inject_on) break;  // closed box without inflow: the free-stream channels are not used
+      if (!ch.in_plane) throw std::invalid_argument("DSMC: variable weights need patches/emitters/faces of a closed box");
+      const int axis = ch.face / 2;
+      double wmin = std::numeric_limits<double>::infinity();
+      for (int c = 0; c < g.num_cells(); ++c) {
+        const Aabb b = g.cell_box(c);
+        const double tol = 1e-12 * (b.hi[axis] - b.lo[axis]);
+        bool hit = ch.plane >= b.lo[axis] - tol && ch.plane <= b.hi[axis] + tol;
+        for (int a = 0; a < 3 && hit; ++a) {
+          if (a == axis || (settings.axisymmetric && a == 2)) continue;
+          hit = ch.phi[a] >= b.lo[a] && ch.plo[a] <= b.hi[a];
+        }
+        if (hit) wmin = std::min(wmin, s.cell_weight_host[static_cast<std::size_t>(c)]);
+      }
+      s.channel_wmin_host.push_back(wmin);
+    }
+    s.channel_wmin = Kokkos::View<double*>("dsmc_channel_wmin", s.channel_wmin_host.size());
+    auto h = Kokkos::create_mirror_view(s.channel_wmin);
+    for (std::size_t c = 0; c < s.channel_wmin_host.size(); ++c) h(c) = s.channel_wmin_host[c];
+    Kokkos::deep_copy(s.channel_wmin, h);
   }
 
   s.allocate(std::min<std::size_t>(settings.max_particles, 1u << 16));
@@ -1939,9 +2502,36 @@ void DsmcSimulation::fill_freestream() {
   for (std::size_t r = 0; r < regions.size(); ++r) {
     const FillRegion& reg = regions[r];
     const Vec3 e = reg.box.extent();
-    const double expected = reg.n * e.x * e.y * e.z / s.set.particle_weight;
+    const double reg_volume = s.set.axisymmetric ? 3.14159265358979323846 * (reg.box.hi.y * reg.box.hi.y - reg.box.lo.y * reg.box.lo.y) * e.x
+                                                 : e.x * e.y * e.z;
+    const double expected = reg.n * reg_volume / s.set.particle_weight;
     RandomStream rng(s.cfg.simulation.random_seed, r, 0, RngStream::InjectionCount);
-    const auto total = static_cast<std::size_t>(std::floor(expected + rng.uniform()));
+    auto total = static_cast<std::size_t>(std::floor(expected + rng.uniform()));
+    // variable weights: particles per cell, n * V(cell ∩ region) / W(cell) each (single rank)
+    std::vector<int> fill_cell_host;
+    if (s.variable_weights) {
+      const DeviceGrid& g = s.grid.grid;
+      for (int c = 0; c < g.num_cells(); ++c) {
+        const Aabb cb = g.cell_box(c);
+        Aabb ob;
+        bool empty = false;
+        for (int a = 0; a < 3; ++a) {
+          ob.lo[a] = std::max(reg.box.lo[a], cb.lo[a]);
+          ob.hi[a] = std::min(reg.box.hi[a], cb.hi[a]);
+          if (!(ob.hi[a] > ob.lo[a]) && !(s.set.axisymmetric && a == 2)) empty = true;
+        }
+        if (empty) continue;
+        const double vol = s.set.axisymmetric
+                               ? 3.14159265358979323846 * (ob.hi.y * ob.hi.y - ob.lo.y * ob.lo.y) * (ob.hi.x - ob.lo.x)
+                               : (ob.hi.x - ob.lo.x) * (ob.hi.y - ob.lo.y) * (ob.hi.z - ob.lo.z);
+        RandomStream rc(s.cfg.simulation.random_seed, static_cast<std::uint64_t>(c), static_cast<std::uint32_t>(r),
+                        RngStream::FillCount);
+        const auto k = static_cast<std::size_t>(
+            std::floor(reg.n * vol / s.cell_weight_host[static_cast<std::size_t>(c)] + rc.uniform()));
+        fill_cell_host.insert(fill_cell_host.end(), k, c);
+      }
+      total = fill_cell_host.size();
+    }
     // several ranks: contiguous share of the ids, then migration to the owners
     const std::size_t lo = total * static_cast<std::size_t>(s.me) / static_cast<std::size_t>(s.nranks);
     const std::size_t local = total * static_cast<std::size_t>(s.me + 1) / static_cast<std::size_t>(s.nranks) - lo;
@@ -1958,6 +2548,12 @@ void DsmcSimulation::fill_freestream() {
                   to_device(cdf, "fill_cdf"), to_device(sigma, "fill_sigma"), s.modes,
                   reg.T, s.next_id + lo,
                   s.cfg.simulation.random_seed, s.set.timestep_s, s.set.particle_weight, s.has_closed};
+    fk.axisymmetric = s.set.axisymmetric;
+    if (s.variable_weights) {
+      fk.fill_cell = to_device(fill_cell_host, "fill_cell");
+      fk.grid = s.grid.grid;
+      fk.cell_weight = s.cell_weight;
+    }
     fk.base = s.n;
     Kokkos::parallel_for("vleo::dsmc_fill", policy(0, local), fk);
     s.n += local;
@@ -2084,6 +2680,13 @@ std::vector<std::uint32_t> DsmcSimulation::species() const {
   return std::vector<std::uint32_t>(h.data(), h.data() + impl_->n);
 }
 
+std::vector<double> DsmcSimulation::particle_weights() const {
+  auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), impl_->cur.weight);
+  return std::vector<double>(h.data(), h.data() + impl_->n);
+}
+
+std::vector<double> DsmcSimulation::cell_weights() const { return impl_->cell_weight_host; }
+
 std::uint64_t DsmcSimulation::pair_collisions(int p, int q) const {
   auto h = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), impl_->pair_acc);
   const int a = std::min(p, q), b = std::max(p, q);
@@ -2159,6 +2762,11 @@ DsmcResult DsmcSimulation::result() const {
       DsmcWallResult w;
       w.face = std::string(kFaceNames[f]);
       w.area_m2 = ext[(axis + 1) % 3] * ext[(axis + 2) % 3];
+      if (s.set.axisymmetric) {  // ring (x faces) or cylinder (y_max); the force tally is that of the (x, r) plane
+        const Aabb& bx = s.inflow_host.domain.box;
+        w.area_m2 = axis == 0 ? 3.14159265358979323846 * (bx.hi.y * bx.hi.y - bx.lo.y * bx.lo.y)
+                              : 2.0 * 3.14159265358979323846 * bx.hi.y * ext.x;
+      }
       w.temperature_K = fb.temperature_K;
       w.velocity_mps = fb.velocity_mps;
       auto wall_est = [&](int q) {
@@ -2177,6 +2785,36 @@ DsmcResult DsmcSimulation::result() const {
     }
   }
 
+  // Boundary fluxes (patches, emitters, inflow/outflow faces): molecules per second per species.
+  for (std::size_t slot = 0; slot < s.flux_regions.size(); ++slot) {
+    for (int q = 0; q < s.nsp; ++q) {
+      const std::size_t col = slot * static_cast<std::size_t>(s.nsp) + static_cast<std::size_t>(q);
+      auto series_est = [&](const std::vector<double>& v) {
+        const SeriesStatistics st = analyze_series(v, s.set.blocks);
+        Estimate e;
+        e.value = st.mean;
+        e.std_error = st.std_error_blocks;
+        e.ci_low = e.value - z * e.std_error;
+        e.ci_high = e.value + z * e.std_error;
+        return e;
+      };
+      const auto& vin = tot.flux_in_series[col];
+      const auto& vout = tot.flux_out_series[col];
+      const auto nonzero = [](const std::vector<double>& v) {
+        return std::any_of(v.begin(), v.end(), [](double x) { return x != 0.0; });
+      };
+      if (!nonzero(vin) && !nonzero(vout)) continue;
+      DsmcFluxResult fr;
+      fr.region = s.flux_regions[slot].name;
+      fr.kind = s.flux_regions[slot].kind;
+      fr.species = s.cfg.gas.species[static_cast<std::size_t>(q)].name;
+      fr.mass_kg = s.cfg.gas.species[static_cast<std::size_t>(q)].mass_kg;
+      fr.in_per_s = series_est(vin);
+      fr.out_per_s = series_est(vout);
+      r.fluxes.push_back(fr);
+    }
+  }
+
   // Surface fields: event sums over the sampling phase -> rates.
   if (s.surface.extent(0) > 0 && s.sampled > 0) {
     // separate host copy: on host backends the mirror would alias the tally
@@ -2184,7 +2822,7 @@ DsmcResult DsmcSimulation::result() const {
                                                                    s.surface.extent(1));
     Kokkos::deep_copy(h, s.surface);
     comm::sum(h.data(), h.size());
-    const double g = s.set.particle_weight / (s.set.timestep_s * static_cast<double>(s.sampled));
+    const double g = (s.variable_weights ? 1.0 : s.set.particle_weight) / (s.set.timestep_s * static_cast<double>(s.sampled));
     SurfaceFields f;
     for (std::size_t t = 0; t < s.num_triangles; ++t) {
       f.force_N.push_back(g * Vec3(h(t, kSurfPx), h(t, kSurfPy), h(t, kSurfPz)));
@@ -2202,7 +2840,7 @@ DsmcResult DsmcSimulation::result() const {
   d.cell_dx_m = g.cell_size.x;
   d.cell_dy_m = g.cell_size.y;
   d.cell_dz_m = g.cell_size.z;
-  const double dx_max = max_abs_component(g.cell_size);
+  const double dx_max = max_abs_component(g.cell_size_max);
   const double dx_min = std::min({g.cell_size.x, g.cell_size.y, g.cell_size.z});
   d.timestep_s = s.set.timestep_s;
   d.lambda_inf_m = s.set.lambda_inf_m;
@@ -2238,7 +2876,7 @@ DsmcResult DsmcSimulation::result() const {
       const double mean_count = cs(c) / static_cast<double>(s.sampled);
       ppc += mean_count;
       if (mean_count < 5.0) ++below5;
-      const double n_cell = mean_count * s.set.particle_weight / (fr(c) * g.cell_volume());
+      const double n_cell = mean_count * s.cell_weight_host[static_cast<std::size_t>(c)] / (fr(c) * g.volume(c));
       if (n_cell > 0.0) {
         const double lam = s.set.lambda_inf_m * n_ref / n_cell;  // density scaling at free-stream temperature
         min_lambda = std::min(min_lambda, lam);
@@ -2330,7 +2968,7 @@ void DsmcSimulation::enable_cell_state_sampling() {
   Impl& s = *impl_;
   if (s.state_sampling) return;
   s.state_sum = Kokkos::View<double**, Kokkos::LayoutLeft>("dsmc_cell_state", s.grid.grid.num_cells(),
-                                                          kCellMom + 2 * s.nsp);
+                                                          kCellMom + (s.nsp > 1 ? 6 : 2) * s.nsp);
   s.state_sampling = true;
   s.state_steps = 0;
   s.state_first_step = s.step_index;
@@ -2349,8 +2987,7 @@ DsmcCellState DsmcSimulation::take_cell_state() {
   const int nc = s.grid.grid.num_cells(), nsp = s.nsp;
   const auto ncs = static_cast<std::size_t>(nc);
   const double steps = static_cast<double>(s.state_steps);
-  const double dt = s.set.timestep_s, W = s.set.particle_weight, kB = constants::k_B;
-  const double v_cell = s.grid.grid.cell_volume();
+  const double dt = s.set.timestep_s, kB = constants::k_B;
   const Vec3 cs = s.grid.grid.cell_size;
   const double edge = std::max({cs.x, cs.y, cs.z});
   const double n_inf = s.cfg.gas.number_density_m3, lambda_inf = s.set.lambda_inf_m;
@@ -2383,6 +3020,11 @@ DsmcCellState DsmcSimulation::take_cell_state() {
   st.cell_size_over_lambda = vec(0.0);
   st.collision_frequency_per_s = vec(nan);
   st.species_number_density_m3.assign(static_cast<std::size_t>(nsp), vec(0.0));
+  const bool per_species = nsp > 1;
+  if (per_species) {
+    st.species_velocity_mps.assign(static_cast<std::size_t>(nsp), std::vector<Vec3>(ncs, Vec3(nan, nan, nan)));
+    st.species_temperature_K.assign(static_cast<std::size_t>(nsp), vec(nan));
+  }
 
   for (int c = 0; c < nc; ++c) {
     const auto u = static_cast<std::size_t>(c);
@@ -2390,20 +3032,37 @@ DsmcCellState DsmcSimulation::take_cell_state() {
     st.gas_fraction[u] = frac;
     const double N = h(c, kCellN);
     if (!(steps > 0.0) || !(frac > 0.0) || !(N > 0.0)) continue;
-    const double v_gas = frac * v_cell;
+    const double v_gas = frac * s.grid.grid.volume(c);
     const double M = h(c, kCellM);
     st.particles[u] = N / steps;
-    const double n = N / steps * W / v_gas;
+    const double n = N / steps * s.cell_weight_host[u] / v_gas;
     st.number_density_m3[u] = n;
-    st.mass_density_kg_m3[u] = M / steps * W / v_gas;
+    st.mass_density_kg_m3[u] = M / steps * s.cell_weight_host[u] / v_gas;
     for (int q = 0; q < nsp; ++q)
-      st.species_number_density_m3[static_cast<std::size_t>(q)][u] = h(c, kCellMom + 2 * q) / steps * W / v_gas;
+      st.species_number_density_m3[static_cast<std::size_t>(q)][u] = h(c, kCellMom + 2 * q) / steps * s.cell_weight_host[u] / v_gas;
+    for (int q = 0; q < nsp && per_species; ++q) {
+      const double nq = h(c, kCellMom + 2 * q);
+      if (!(nq > 0.0)) continue;
+      const int b = kCellMom + 2 * nsp + 4 * q;
+      const Vec3 uq(h(c, b) / nq, h(c, b + 1) / nq, h(c, b + 2) / nq);
+      st.species_velocity_mps[static_cast<std::size_t>(q)][u] = uq;
+      const double spread_q = h(c, b + 3) - nq * norm2(uq);
+      if (nq >= 2.0 && spread_q > 1e-9 * h(c, b + 3))
+        st.species_temperature_K[static_cast<std::size_t>(q)][u] =
+            modes[static_cast<std::size_t>(q)].mass * spread_q / (3.0 * kB * nq);
+    }
     const Vec3 mv(h(c, kCellMV), h(c, kCellMV + 1), h(c, kCellMV + 2));
     const Vec3 vel = mv / M;
     st.velocity_mps[u] = vel;
     const double lambda = lambda_inf * n_inf / n;
     st.mean_free_path_m[u] = lambda;
-    st.cell_size_over_lambda[u] = edge / lambda;
+    double edge_c = edge;
+    if (s.grid.grid.graded) {  // graded grid: the largest edge of this cell (the thin z extent of an axisymmetric box does not count)
+      const Aabb cb = s.grid.grid.cell_box(c);
+      edge_c = std::max(cb.hi.x - cb.lo.x, cb.hi.y - cb.lo.y);
+      if (!s.set.axisymmetric) edge_c = std::max(edge_c, cb.hi.z - cb.lo.z);
+    }
+    st.cell_size_over_lambda[u] = edge_c / lambda;
     st.collision_frequency_per_s[u] = 2.0 * h(c, kCellColl) / (N * dt);
     // Translational temperature from the second moment about the window mean
     // velocity. It needs a velocity spread: with fewer than two samples, or

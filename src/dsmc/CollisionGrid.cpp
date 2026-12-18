@@ -8,14 +8,80 @@
 
 namespace vleo {
 
-DeviceGrid make_device_grid(const Domain& domain, double cell_size, std::int64_t max_cells) {
+namespace {
+
+// Cell size at coordinate x: geometric interpolation between the breakpoints, constant outside.
+double profile_size(const SizeProfile& p, double x) {
+  if (x <= p.front()[0]) return p.front()[1];
+  if (x >= p.back()[0]) return p.back()[1];
+  std::size_t k = 1;
+  while (p[k][0] < x) ++k;
+  const double t = (x - p[k - 1][0]) / (p[k][0] - p[k - 1][0]);
+  return p[k - 1][1] * std::pow(p[k][1] / p[k - 1][1], t);
+}
+
+// Cell boundaries of a graded axis from lo to hi: x_{i+1} = x_i + size(x_i); a last cell shorter than a third of
+// the preceding one is merged into it.
+std::vector<double> graded_nodes(const SizeProfile& p, double lo, double hi, std::int64_t max_cells) {
+  std::vector<double> nd{lo};
+  double x = lo;
+  while (x < hi) {
+    double step = profile_size(p, x);
+    if (!(step > 0.0)) throw GeometryError("DSMC cell size profile: sizes must be positive");
+    double next = x + step;
+    if (hi - next < step / 3.0) next = hi;
+    nd.push_back(std::min(next, hi));
+    x = nd.back();
+    if (static_cast<std::int64_t>(nd.size()) > max_cells + 1) throw GeometryError("DSMC grid too fine along one axis");
+  }
+  return nd;
+}
+
+Kokkos::View<const double*> to_view(const std::vector<double>& v, const char* label) {
+  Kokkos::View<double*> d(label, v.size());
+  auto h = Kokkos::create_mirror_view(d);
+  for (std::size_t i = 0; i < v.size(); ++i) h(i) = v[i];
+  Kokkos::deep_copy(d, h);
+  return d;
+}
+
+}  // namespace
+
+std::array<std::int64_t, 3> grid_dimensions(const Domain& domain, double cell_size, std::int64_t max_cells, bool axisymmetric,
+                                            const std::array<SizeProfile, 3>& profile) {
+  const Vec3 e = domain.box.extent();
+  std::array<std::int64_t, 3> n{};
+  for (int k = 0; k < 3; ++k) {
+    if (!profile[static_cast<std::size_t>(k)].empty() && !(axisymmetric && k == 2)) {
+      n[static_cast<std::size_t>(k)] = static_cast<std::int64_t>(
+          graded_nodes(profile[static_cast<std::size_t>(k)], domain.box.lo[k], domain.box.hi[k], max_cells).size()) - 1;
+    } else {
+      n[static_cast<std::size_t>(k)] =
+          (axisymmetric && k == 2) ? 1 : std::max<std::int64_t>(1, static_cast<std::int64_t>(std::ceil(e[k] / cell_size * (1.0 - 1e-12))));
+    }
+  }
+  return n;
+}
+
+DeviceGrid make_device_grid(const Domain& domain, double cell_size, std::int64_t max_cells, bool axisymmetric,
+                            const std::array<SizeProfile, 3>& profile, bool with_views) {
   if (!(cell_size > 0.0)) throw GeometryError("DSMC cell size must be positive");
   const Vec3 e = domain.box.extent();
   DeviceGrid g;
   g.origin = domain.box.lo;
+  g.axisymmetric = axisymmetric;
+  if (axisymmetric && domain.box.lo.y != 0.0)
+    throw GeometryError("axisymmetric DSMC: the box must start at the axis (y_min = 0)");
   int n[3];
+  std::vector<double> nd[3];
   for (int k = 0; k < 3; ++k) {
-    const double cells = std::ceil(e[k] / cell_size * (1.0 - 1e-12));
+    if (!profile[static_cast<std::size_t>(k)].empty() && !(axisymmetric && k == 2)) {
+      nd[k] = graded_nodes(profile[static_cast<std::size_t>(k)], domain.box.lo[k], domain.box.hi[k], max_cells);
+      if (nd[k].size() > 10000001) throw GeometryError("DSMC grid too fine along one axis");
+      n[k] = static_cast<int>(nd[k].size()) - 1;
+      continue;
+    }
+    const double cells = (axisymmetric && k == 2) ? 1.0 : std::ceil(e[k] / cell_size * (1.0 - 1e-12));
     if (cells > 1e7) throw GeometryError("DSMC grid too fine along one axis");
     n[k] = std::max(1, static_cast<int>(cells));
   }
@@ -30,7 +96,27 @@ DeviceGrid make_device_grid(const Domain& domain, double cell_size, std::int64_t
     throw GeometryError(os.str());
   }
   g.cell_size = Vec3(e.x / n[0], e.y / n[1], e.z / n[2]);
+  g.cell_size_max = g.cell_size;
+  for (int k = 0; k < 3; ++k) {
+    if (nd[k].empty()) continue;
+    double mn = 1e300, mx = 0.0;
+    for (std::size_t i = 1; i < nd[k].size(); ++i) {
+      mn = std::min(mn, nd[k][i] - nd[k][i - 1]);
+      mx = std::max(mx, nd[k][i] - nd[k][i - 1]);
+    }
+    g.cell_size[k] = mn;
+    g.cell_size_max[k] = mx;
+    g.graded = true;
+  }
   g.inv_cell_size = Vec3(1.0 / g.cell_size.x, 1.0 / g.cell_size.y, 1.0 / g.cell_size.z);
+  if (g.graded) {
+    if (with_views && !nd[0].empty()) g.nodes_x = to_view(nd[0], "grid_nodes_x");
+    if (with_views && !nd[1].empty()) g.nodes_y = to_view(nd[1], "grid_nodes_y");
+    if (with_views && !nd[2].empty()) g.nodes_z = to_view(nd[2], "grid_nodes_z");
+    // uniform axes of a graded grid: exact division as before
+    for (int k = 0; k < 3; ++k)
+      if (nd[k].empty()) g.inv_cell_size[k] = 1.0 / (e[k] / n[k]), g.cell_size[k] = e[k] / n[k];
+  }
   return g;
 }
 
@@ -74,14 +160,31 @@ struct CutCellKernel {
   KOKKOS_INLINE_FUNCTION void operator()(const Member& t) const {
     const int c = cells(t.league_rank());
     const Aabb b = grid.cell_box(c);
+    if (grid.axisymmetric) {
+      // (x, r) plane at the mid-plane of the slab: ns x ns points, equal-area strata in r (equal weights)
+      const int total2 = ns * ns;
+      int outside2 = 0;
+      Kokkos::parallel_reduce(
+          Kokkos::TeamThreadRange(t, total2),
+          [&](const int q, int& o) {
+            const int i = q % ns, j = q / ns;
+            const double r2 = b.lo.y * b.lo.y + (j + 0.5) / ns * (b.hi.y * b.hi.y - b.lo.y * b.lo.y);
+            const Vec3 p(b.lo.x + (i + 0.5) * (b.hi.x - b.lo.x) / ns, Kokkos::sqrt(r2), 0.5 * (b.lo.z + b.hi.z));
+            o += inside_body(geo, p) ? 0 : 1;
+          },
+          outside2);
+      Kokkos::single(Kokkos::PerTeam(t),
+                     [&]() { fraction(c) = static_cast<double>(outside2) / static_cast<double>(total2); });
+      return;
+    }
     const int total = ns * ns * ns;
     int outside = 0;
     Kokkos::parallel_reduce(
         Kokkos::TeamThreadRange(t, total),
         [&](const int q, int& o) {
           const int i = q % ns, j = (q / ns) % ns, k = q / (ns * ns);
-          const Vec3 p(b.lo.x + (i + 0.5) * grid.cell_size.x / ns, b.lo.y + (j + 0.5) * grid.cell_size.y / ns,
-                       b.lo.z + (k + 0.5) * grid.cell_size.z / ns);
+          const Vec3 p(b.lo.x + (i + 0.5) * (b.hi.x - b.lo.x) / ns, b.lo.y + (j + 0.5) * (b.hi.y - b.lo.y) / ns,
+                       b.lo.z + (k + 0.5) * (b.hi.z - b.lo.z) / ns);
           o += inside_body(geo, p) ? 0 : 1;
         },
         outside);
@@ -94,25 +197,20 @@ struct CutCellKernel {
 CollisionGrid make_collision_grid(const Domain& domain, double cell_size, const Geometry& geometry,
                                   const GridOptions& options) {
   CollisionGrid cg;
-  cg.grid = make_device_grid(domain, cell_size, options.max_cells);
+  cg.grid = make_device_grid(domain, cell_size, options.max_cells, options.axisymmetric, options.profile);
   const DeviceGrid& g = cg.grid;
   const int nc = g.num_cells();
 
   // Cut candidates: cells overlapping the bounding box of a closed-surface triangle.
   std::vector<std::uint8_t> cand(static_cast<std::size_t>(nc), 0);
   bool has_closed = false;
-  auto clamp_index = [](double x, double inv, int n) {
-    const int i = static_cast<int>(std::floor(x * inv));
-    return std::clamp(i, 0, n - 1);
-  };
   for (std::size_t t = 0; t < geometry.host.size(); ++t) {
     if (geometry.host.two_sided[t]) continue;
     has_closed = true;
     const Aabb tb = bounding_box(geometry.host.triangles[t]);
-    const Vec3 lo = tb.lo - g.origin, hi = tb.hi - g.origin;
-    const int x0 = clamp_index(lo.x, g.inv_cell_size.x, g.nx), x1 = clamp_index(hi.x, g.inv_cell_size.x, g.nx);
-    const int y0 = clamp_index(lo.y, g.inv_cell_size.y, g.ny), y1 = clamp_index(hi.y, g.inv_cell_size.y, g.ny);
-    const int z0 = clamp_index(lo.z, g.inv_cell_size.z, g.nz), z1 = clamp_index(hi.z, g.inv_cell_size.z, g.nz);
+    const int x0 = g.axis_index(0, tb.lo.x), x1 = g.axis_index(0, tb.hi.x);
+    const int y0 = g.axis_index(1, tb.lo.y), y1 = g.axis_index(1, tb.hi.y);
+    const int z0 = g.axis_index(2, tb.lo.z), z1 = g.axis_index(2, tb.hi.z);
     // A triangle exactly on a cell face touches both neighbours: include them.
     for (int z = std::max(0, z0 - 1); z <= std::min(g.nz - 1, z1 + 1); ++z)
       for (int y = std::max(0, y0 - 1); y <= std::min(g.ny - 1, y1 + 1); ++y)
@@ -163,7 +261,7 @@ CollisionGrid make_collision_grid(const Domain& domain, double cell_size, const 
   auto hv = Kokkos::create_mirror_view(veff);
   GridReport& r = cg.report;
   r.cells = nc;
-  r.domain_volume_m3 = g.cell_volume() * nc;
+  r.domain_volume_m3 = g.total_volume();
   for (int c = 0; c < nc; ++c) {
     const double fc = f(c);
     r.cut_candidates += cand[static_cast<std::size_t>(c)];
@@ -175,8 +273,9 @@ CollisionGrid make_collision_grid(const Domain& domain, double cell_size, const 
     }
     if (fc > 0.0 && fc < 1.0) ++r.cut_cells;
     if (fc > 0.0 && fc < options.small_fraction) ++r.small_cells;
-    r.gas_volume_m3 += fc * g.cell_volume();
-    hv(c) = std::max(fc, options.small_fraction) * g.cell_volume();
+    const double vc = g.volume(c);
+    r.gas_volume_m3 += fc * vc;
+    hv(c) = std::max(fc, options.small_fraction) * vc;
   }
   Kokkos::deep_copy(veff, hv);
   cg.collision_volume = veff;
