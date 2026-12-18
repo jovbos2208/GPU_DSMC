@@ -235,6 +235,7 @@ dsmc:
     y: {fmt(py)}
   timestep_mode: automatic
   particles_per_cell_target: {p['ppc']}   # at the reference weight / radius
+  max_particles: {p.get('max_particles', 30000000)}   # the start fill alone needs ~2.4e6; 16 GB hold ~4e7
   weights:
     radial: true
     reference_radius_m: {ref_r:.6g}
