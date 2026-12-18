@@ -404,11 +404,9 @@ int prepare_case(const Options& opt, const CaseInput& in, GeometryCache& cache, 
     return kExitConfigError;
   }
   const bool write_states = cfg.simulation.mode == vleo::SolverMode::DSMC && cfg.dsmc.dt_DSMCState_out.has_value();
-  if (write_states && !vleo::vtkhdf_available()) {
-    std::cerr << "error: dsmc.dt_DSMCState_out: HDF5 output is not available in this build "
-                 "(install the HDF5 C library and configure with -DVLEO_HDF5=ON)\n";
-    return kExitConfigError;
-  }
+  if (write_states && !vleo::vtkhdf_available())
+    std::cerr << "note: dsmc.dt_DSMCState_out: HDF5 output is not available in this build, the cell states are "
+                 "written as CSV (dsmc_state_NNNNNN.csv)\n";
   if (opt.histories > 0) cfg.tpmc.particle_histories = opt.histories;
   if (opt.sample_steps) {
     if (*opt.sample_steps < 2 || *opt.sample_steps < cfg.dsmc.blocks) {
@@ -519,7 +517,8 @@ int run_case(const Options& opt, PreparedCase& pc, const std::optional<vleo::Pla
       }
       on_state = [&](const vleo::DsmcCellState& st) {
         char name[64];
-        std::snprintf(name, sizeof(name), "dsmc_state_%06llu.vtkhdf", static_cast<unsigned long long>(st.index));
+        std::snprintf(name, sizeof(name), vleo::vtkhdf_available() ? "dsmc_state_%06llu.vtkhdf" : "dsmc_state_%06llu.csv",
+                      static_cast<unsigned long long>(st.index));
         fs::create_directories(state_dir);
         vleo::write_dsmc_cell_state(state_dir / name, st);
         state_files.emplace_back(name, st.time_s);

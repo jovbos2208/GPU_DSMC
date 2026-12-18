@@ -54,8 +54,37 @@ Cell-state output (`dsmc.dt_DSMCState_out`) contains, for mixtures, per species 
 temperature and velocity (`temperature_trans_H2_K`, `velocity_H2_jet_mps`, ...); jet and background are distinct
 species only as a tag (identical gas data), so the sum is the physical H2 field.
 
+## Free-jet comparison with SPARTA (done, 2026-12-18)
+
+Set-up `scripts/freejet_setup.py` (same case for both codes): sonic H2 jet (r₀ = 0.25 mm, n = 1.4·10²⁴ m⁻³, T = 300 K,
+u = 1318.5 m/s) into vacuum, axisymmetric box 4 mm × 2 mm, uniform 2 µm cells (2·10⁶), Δt = 2·10⁻¹⁰ s, radial weights
+(≈ 20 particles per cell at r₀/2), 20000 warm-up + 20000 sampled steps; SPARTA 27 Aug 2026 (`weight cell radius`,
+`fix emit/face … region`, 6 ranks), vleo_solver cpu-release. Evaluation `scripts/freejet_compare.py`, figures
+`scripts/freejet_plots.py` (`docs/freejet_figures/`), start-up video `scripts/freejet_video.py`.
+
+Centre line (mean over r < 50 µm, x ± 10 µm):
+
+| x/D | n vleo [m⁻³] | n SPARTA [m⁻³] | Δn [%] | u vleo / SPARTA [m/s] | T_tr vleo / SPARTA [K] | T isentropic (A–S) [K] |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 2.68e23 | 2.68e23 | 0.0 | 2436 / 2440 | 145.4 / 145.6 | 185 |
+| 2 | 7.07e22 | 7.05e22 | 0.3 | 2764 / 2773 | 82.1 / 81.4 | 105 |
+| 3 | 2.97e22 | 3.07e22 | −3.2 | 2873 / 2893 | 56.9 / 57.4 | 75 |
+| 4 | 1.67e22 | 1.64e22 | 1.7 | 2925 / 2933 | 45.4 / 44.8 | 59 |
+| 6 | 6.99e21 | 7.31e21 | −4.4 | 2989 / 2992 | 31.5 / 31.9 | 42 |
+| 8 | 3.84e21 | 3.60e21 | 6.8 | 3025 / 3030 | 25.6 / 24.7 | 34 |
+
+Mean |Δn| = 2.8 %, u within 0.7 %, T_tr within 3.5 %; radial n at x = 2 mm agrees to 1–6 % for r ≥ 50 µm. The cells on the
+axis itself hold few particles (noise 35 % and more). Both codes lie ~30 % (n) and ~20 % (T) below the isentropic
+Ashkenas–Sherman correlation (sonic Maxwell emitter instead of a nozzle flow, frozen rotation): the correlation is an
+order of magnitude check, not a reference at this level.
+
+Pitfalls found: SPARTA's `compute grid temp` does not subtract the streaming velocity (use `compute thermal/grid`;
+`freejet_compare.py` corrects T = T_kin − m(u²+v²)/3k); `global weight cell radius` multiplies `fnum` by r·Δx and must
+follow `create_grid`; `balance_grid rcb cell` broke the weights on the 2·10⁶-cell grid (use `create_grid … block Np 1 1`).
+Without HDF5 the cell states are written as CSV.
+
 ## Status
 
-Verified: each M7 feature has its unit tests (`test_dsmc_patches`, `_axi`, `_weights`, `_graded`). The full-resolution
-pump run itself, the SPARTA comparison and the convergence study have **not** been performed (they need the server GPU
-and a SPARTA installation).
+Verified: the free jet against SPARTA (above); each M7 feature has its unit tests (`test_dsmc_patches`, `_axi`, `_weights`, `_graded`). The full-resolution
+pump run itself (planned on the server hagen), the SPARTA comparison of the full pump and the convergence study have
+**not** been performed.
