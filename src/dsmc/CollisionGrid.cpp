@@ -45,6 +45,12 @@ Kokkos::View<const double*> to_view(const std::vector<double>& v, const char* la
   return d;
 }
 
+Kokkos::View<const double*, Kokkos::HostSpace> to_host_view(const std::vector<double>& v, const char* label) {
+  Kokkos::View<double*, Kokkos::HostSpace> h(label, v.size());
+  for (std::size_t i = 0; i < v.size(); ++i) h(i) = v[i];
+  return h;
+}
+
 }  // namespace
 
 std::array<std::int64_t, 3> grid_dimensions(const Domain& domain, double cell_size, std::int64_t max_cells, bool axisymmetric,
@@ -110,9 +116,9 @@ DeviceGrid make_device_grid(const Domain& domain, double cell_size, std::int64_t
   }
   g.inv_cell_size = Vec3(1.0 / g.cell_size.x, 1.0 / g.cell_size.y, 1.0 / g.cell_size.z);
   if (g.graded) {
-    if (with_views && !nd[0].empty()) g.nodes_x = to_view(nd[0], "grid_nodes_x");
-    if (with_views && !nd[1].empty()) g.nodes_y = to_view(nd[1], "grid_nodes_y");
-    if (with_views && !nd[2].empty()) g.nodes_z = to_view(nd[2], "grid_nodes_z");
+    if (with_views && !nd[0].empty()) g.nodes_x = to_view(nd[0], "grid_nodes_x"), g.hnodes_x = to_host_view(nd[0], "grid_hnodes_x");
+    if (with_views && !nd[1].empty()) g.nodes_y = to_view(nd[1], "grid_nodes_y"), g.hnodes_y = to_host_view(nd[1], "grid_hnodes_y");
+    if (with_views && !nd[2].empty()) g.nodes_z = to_view(nd[2], "grid_nodes_z"), g.hnodes_z = to_host_view(nd[2], "grid_hnodes_z");
     // uniform axes of a graded grid: exact division as before
     for (int k = 0; k < 3; ++k)
       if (nd[k].empty()) g.inv_cell_size[k] = 1.0 / (e[k] / n[k]), g.cell_size[k] = e[k] / n[k];

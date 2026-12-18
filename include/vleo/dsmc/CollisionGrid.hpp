@@ -41,6 +41,8 @@ struct DeviceGrid {
   int nx = 1, ny = 1, nz = 1;
   bool graded = false;                       // at least one axis has node coordinates
   Kokkos::View<const double*> nodes_x, nodes_y, nodes_z;  // n + 1 cell boundaries of a graded axis (empty: uniform)
+  // Host copies of the nodes: host code (setup, output) must not read the device views (HIP/CUDA: other memory space).
+  Kokkos::View<const double*, Kokkos::HostSpace> hnodes_x, hnodes_y, hnodes_z;
   bool axisymmetric = false;  // y is the radius (>= 0), nz = 1: cells are rings of revolution
 
   KOKKOS_INLINE_FUNCTION int num_cells() const { return nx * ny * nz; }
@@ -50,18 +52,25 @@ struct DeviceGrid {
   KOKKOS_INLINE_FUNCTION const Kokkos::View<const double*>& nodes(int a) const {
     return a == 0 ? nodes_x : (a == 1 ? nodes_y : nodes_z);
   }
+  KOKKOS_INLINE_FUNCTION const Kokkos::View<const double*, Kokkos::HostSpace>& host_nodes(int a) const {
+    return a == 0 ? hnodes_x : (a == 1 ? hnodes_y : hnodes_z);
+  }
+  // Node i of axis a: the host copy in host code, the device view in kernels.
+  KOKKOS_INLINE_FUNCTION double node_at(int a, int i) const {
+    KOKKOS_IF_ON_HOST(return host_nodes(a)(i);)
+    KOKKOS_IF_ON_DEVICE(return nodes(a)(i);)
+  }
   KOKKOS_INLINE_FUNCTION int count(int a) const { return a == 0 ? nx : (a == 1 ? ny : nz); }
 
   // Index of the cell of coordinate x (absolute) along axis a; outside the domain: the nearest boundary cell.
   KOKKOS_INLINE_FUNCTION int axis_index(int a, double x) const {
     const int n = count(a);
     if (graded) {
-      const Kokkos::View<const double*>& nd = nodes(a);
-      if (nd.extent(0) > 0) {  // binary search: nd(i) <= x < nd(i + 1)
+      if (nodes(a).extent(0) > 0) {  // binary search: nd(i) <= x < nd(i + 1)
         int lo = 0, hi = n;
         while (hi - lo > 1) {
           const int mid = (lo + hi) / 2;
-          if (nd(mid) <= x)
+          if (node_at(a, mid) <= x)
             lo = mid;
           else
             hi = mid;
@@ -74,7 +83,7 @@ struct DeviceGrid {
   }
   // Lower and upper boundary of cell i along axis a.
   KOKKOS_INLINE_FUNCTION double node(int a, int i) const {
-    if (graded && nodes(a).extent(0) > 0) return nodes(a)(i);
+    if (graded && nodes(a).extent(0) > 0) return node_at(a, i);
     return origin[a] + i * cell_size[a];
   }
 
