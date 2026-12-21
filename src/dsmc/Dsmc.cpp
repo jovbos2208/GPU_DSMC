@@ -2881,7 +2881,13 @@ DsmcResult DsmcSimulation::result() const {
         const double lam = s.set.lambda_inf_m * n_ref / n_cell;  // density scaling at free-stream temperature
         min_lambda = std::min(min_lambda, lam);
         if (fr(c) >= 0.25) min_lambda_resolved = std::min(min_lambda_resolved, lam);
-        if (dx_max > lam) ++coarse;
+        double edge_c = dx_max;
+        if (g.graded) {  // graded grid: the edge of this cell (the global maximum would flag every dense cell)
+          const Aabb cb = g.cell_box(c);
+          edge_c = std::max(cb.hi.x - cb.lo.x, cb.hi.y - cb.lo.y);
+          if (!s.set.axisymmetric) edge_c = std::max(edge_c, cb.hi.z - cb.lo.z);
+        }
+        if (edge_c > lam) ++coarse;
       }
     }
     d.mean_particles_per_gas_cell = gas > 0 ? ppc / static_cast<double>(gas) : 0.0;
