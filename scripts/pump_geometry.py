@@ -30,7 +30,7 @@ P = dict(
     r_tube=0.75e-3, r_bore=0.25e-3, x_nozzle=14.0e-3, R_chamber=12.0e-3, x_cone=14.0e-3, L_cone=11.0e-3,
     R_neck=2.0e-3, L_neck=10.0e-3, wall_margin=1.0e-3, overshoot=1.0e-3, emitter_offset=2.0e-7,
     T=300.0, T_wall=300.0, n_bg=2.414e20, n_jet=1.4e24, u_jet=1318.5,
-    dx_nozzle=0.8e-6, ppc=20, warmup_steps=20000, sample_steps=20000,
+    dx_nozzle=0.8e-6, plume_fine=1, ppc=20, warmup_steps=20000, sample_steps=20000,
 )
 
 
@@ -158,8 +158,14 @@ def size_profiles(p, c):
         return min(x * c, 1.5e-3)
 
     h0 = p["dx_nozzle"] * c
-    px = [(0.0, sz(1.5e-3)), (xn - 6.0e-3, sz(1.5e-3)), (xn - 2.0e-3, sz(0.2e-3)), (xn - 0.5e-3, sz(20e-6)),
-          (xn, h0), (xn + 0.3e-3, sz(25e-6)), (xn + 1.5e-3, sz(200e-6)), (xn + 6.0e-3, sz(500e-6)), (L, sz(500e-6))]
+    up = [(0.0, sz(1.5e-3)), (xn - 6.0e-3, sz(1.5e-3)), (xn - 2.0e-3, sz(0.2e-3)), (xn - 0.5e-3, sz(20e-6)), (xn, h0)]
+    if p.get("plume_fine", 1):
+        # cell <= lambda/2 on the axis of the plume (lambda = 2 um at the exit, 4 um at +0.3 mm, 35 um at +1 mm, 130 um at +2 mm)
+        down = [(xn + 0.1e-3, sz(1.2e-6)), (xn + 0.3e-3, sz(2.5e-6)), (xn + 0.5e-3, sz(5e-6)), (xn + 1.0e-3, sz(15e-6)),
+                (xn + 2.0e-3, sz(60e-6)), (xn + 4.0e-3, sz(300e-6)), (xn + 6.0e-3, sz(500e-6))]
+    else:  # first version (M7.6): cell 25 um at +0.3 mm, 4.7 lambda there
+        down = [(xn + 0.3e-3, sz(25e-6)), (xn + 1.5e-3, sz(200e-6)), (xn + 6.0e-3, sz(500e-6))]
+    px = up + down + [(L, sz(500e-6))]
     py = [(0.0, h0), (p["r_bore"], h0), (1.0e-3, sz(25e-6)), (5.0e-3, sz(200e-6)), (R + p["wall_margin"], sz(500e-6))]
     return px, py
 

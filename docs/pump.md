@@ -33,7 +33,7 @@ state is the boundary condition of the emitter.
 ## Resolution
 
 λ at the nozzle exit is ≈ 1.9 µm (n = 1.4·10²⁴ m⁻³), in the background ≈ 11 mm. The grid is a graded tensor grid
-(0.8 µm at the exit, growing to 0.5 mm; ≈ 2.7·10⁵ cells). With a tensor grid the fine cells also exist at the
+(0.8 µm at the exit, growing to 0.5 mm; ≈ 4.4·10⁵ cells; `--set plume_fine=0` gives the first version with 2.7·10⁵ cells, whose cell was 4.7 λ at +0.3 mm behind the nozzle). With a tensor grid the fine cells also exist at the
 upstream/lateral side of the exit plane at the same x or r; there the gas is rarefied and the aspect ratio of the
 cells is large, which costs particles but not accuracy of the jet.
 Weights: radial (W ∝ r, ppc = 20 in a nozzle cell at r = r_bore; the far background then holds ~10² particles per cell). Weight regions are possible; keep the weight ratio of neighbouring cells ≤ 3. With a coarse test (`--coarse`) W becomes so large that the inlet injects only a few particles per run: use it for checks of the setup, not of fluxes.
