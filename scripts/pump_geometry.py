@@ -30,7 +30,7 @@ P = dict(
     r_tube=0.75e-3, r_bore=0.25e-3, x_nozzle=14.0e-3, R_chamber=12.0e-3, x_cone=14.0e-3, L_cone=11.0e-3,
     R_neck=2.0e-3, L_neck=10.0e-3, wall_margin=1.0e-3, overshoot=1.0e-3, emitter_offset=2.0e-7,
     T=300.0, T_wall=300.0, n_bg=2.414e20, n_jet=1.4e24, u_jet=1318.5,
-    dx_nozzle=0.8e-6, plume_fine=1, ppc=20, warmup_steps=20000, sample_steps=20000,
+    dx_nozzle=0.8e-6, plume_fine=1, cone_cell=500e-6, neck_cell=500e-6, ppc=20, warmup_steps=20000, sample_steps=20000,
 )
 
 
@@ -165,7 +165,10 @@ def size_profiles(p, c):
                 (xn + 2.0e-3, sz(60e-6)), (xn + 4.0e-3, sz(300e-6)), (xn + 6.0e-3, sz(500e-6))]
     else:  # first version (M7.6): cell 25 um at +0.3 mm, 4.7 lambda there
         down = [(xn + 0.3e-3, sz(25e-6)), (xn + 1.5e-3, sz(200e-6)), (xn + 6.0e-3, sz(500e-6))]
-    px = up + down + [(L, sz(500e-6))]
+    xe = p["x_cone"] + p["L_cone"]  # end of the cone = start of the neck
+    far = [(xn + 6.0e-3, sz(p.get("cone_cell", 500e-6))), (xe - 1.0e-3, sz(p.get("cone_cell", 500e-6))),
+           (xe + 1.0e-3, sz(p.get("neck_cell", 500e-6))), (L, sz(p.get("neck_cell", 500e-6)))]
+    px = up + down[:-1] + far  # down[-1] (xn + 6 mm) is the first point of far
     py = [(0.0, h0), (p["r_bore"], h0), (1.0e-3, sz(25e-6)), (5.0e-3, sz(200e-6)), (R + p["wall_margin"], sz(500e-6))]
     return px, py
 
